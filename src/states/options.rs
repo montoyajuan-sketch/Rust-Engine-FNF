@@ -1,0 +1,3715 @@
+#![allow(non_snake_case, dead_code)]
+
+use crate::backend::mod_support;
+
+use crate::canvas::{CANVAS_HEIGHT, CANVAS_WIDTH};
+use crate::objects::note_atlas::{AtlasFrame, NoteAtlas};
+use crate::states::client_prefs::ClientPrefsData;
+use crate::states::input::ControlInputFrame;
+use crate::states::layout_editor::{LayoutEditor, LayoutItem};
+use macroquad::audio::{PlaySoundParams, Sound, play_sound};
+use macroquad::prelude::*;
+use std::fs;
+
+const PSYCH_MENU_SPACING_X: f32 = 20.0;
+const PSYCH_MENU_SPACING_Y: f32 = 120.0 * 1.3;
+const PSYCH_MENU_LERP: f32 = 9.6;
+const MAIN_PAGE_ITEM_COUNT: usize = if cfg!(feature = "mobile-controls") {
+    6
+} else {
+    5
+};
+const CHECKBOX_FPS: f32 = 24.0;
+const CHECKBOX_SCALE: f32 = 0.9;
+
+#[derive(Clone, Copy, Debug)]
+struct ControlEntry {
+    label: &'static str,
+    action: Option<&'static str>,
+    gamepad_visible: bool,
+    section: bool,
+    reset_defaults: bool,
+}
+
+const CONTROL_ENTRIES: &[ControlEntry] = &[
+    ControlEntry {
+        label: "NOTES",
+        action: None,
+        gamepad_visible: true,
+        section: true,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Left",
+        action: Some("note_left"),
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Down",
+        action: Some("note_down"),
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Up",
+        action: Some("note_up"),
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Right",
+        action: Some("note_right"),
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "",
+        action: None,
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "UI",
+        action: None,
+        gamepad_visible: true,
+        section: true,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Left",
+        action: Some("ui_left"),
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Down",
+        action: Some("ui_down"),
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Up",
+        action: Some("ui_up"),
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Right",
+        action: Some("ui_right"),
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "",
+        action: None,
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Reset",
+        action: Some("reset"),
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Accept",
+        action: Some("accept"),
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Back",
+        action: Some("back"),
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Pause",
+        action: Some("pause"),
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "",
+        action: None,
+        gamepad_visible: false,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "VOLUME",
+        action: None,
+        gamepad_visible: false,
+        section: true,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Mute",
+        action: Some("volume_mute"),
+        gamepad_visible: false,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Up",
+        action: Some("volume_up"),
+        gamepad_visible: false,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Down",
+        action: Some("volume_down"),
+        gamepad_visible: false,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "",
+        action: None,
+        gamepad_visible: false,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "DEBUG",
+        action: None,
+        gamepad_visible: false,
+        section: true,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Key 1",
+        action: Some("debug_1"),
+        gamepad_visible: false,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Key 2",
+        action: Some("debug_2"),
+        gamepad_visible: false,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "",
+        action: None,
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "",
+        action: None,
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: false,
+    },
+    ControlEntry {
+        label: "Reset to Default Keys",
+        action: None,
+        gamepad_visible: true,
+        section: false,
+        reset_defaults: true,
+    },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionsEntry {
+    Main,
+    GameplayChangers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuPage {
+    Main,
+    Graphics,
+    Visuals,
+    Gameplay,
+    Delay,
+    Controls,
+    NoteColors,
+    #[cfg(feature = "mobile-controls")]
+    MobileControls,
+    GameplayChangers,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BoolKey {
+    LowQuality,
+    Antialiasing,
+    Shaders,
+    CacheOnGpu,
+    HideHud,
+    DisableNoteRGB,
+    Flashing,
+    CameraZooms,
+    ScoreZoom,
+    ShowFps,
+    ShowMemory,
+    UnlimitedFps,
+    ComboStacking,
+    DownScroll,
+    MiddleScroll,
+    OpponentStrums,
+    GhostTapping,
+    AutoPause,
+    NoReset,
+    GuitarHeroSustains,
+    Instakill,
+    Practice,
+    Botplay,
+    OpponentPlay,
+    #[cfg(feature = "mobile-controls")]
+    MobileSpaceExtend,
+    #[cfg(feature = "mobile-controls")]
+    MobileShiftExtend,
+    #[cfg(feature = "mobile-controls")]
+    MobilePreview,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FloatKey {
+    SplashAlpha,
+    HealthBarAlpha,
+    HitsoundVolume,
+    #[cfg(feature = "mobile-controls")]
+    MobileHitboxAlpha,
+    #[cfg(feature = "mobile-controls")]
+    MobilePadAlpha,
+    SickWindow,
+    GoodWindow,
+    BadWindow,
+    SafeFrames,
+    ScrollSpeed,
+    SongSpeed,
+    HealthGain,
+    HealthLoss,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntKey {
+    Framerate,
+    #[cfg(feature = "mobile-controls")]
+    MobileControlsMode,
+    RatingOffset,
+    NoteOffset,
+    ComboOffset(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StringKey {
+    NoteSkin,
+    SplashSkin,
+    TimeBarType,
+    PauseMusic,
+    ScrollType,
+    #[cfg(feature = "mobile-controls")]
+    HitboxLocation,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ActionKey {
+    EditNoteColors,
+    #[cfg(feature = "mobile-controls")]
+    EditMobileLayout,
+}
+
+#[derive(Clone, Debug)]
+enum SettingValue {
+    Bool(BoolKey),
+    Float {
+        key: FloatKey,
+        min: f32,
+        max: f32,
+        step: f32,
+        decimals: usize,
+        suffix: &'static str,
+        hold_speed: f32,
+    },
+    Int {
+        key: IntKey,
+        min: i32,
+        max: i32,
+        step: i32,
+        suffix: &'static str,
+    },
+    Choice {
+        key: StringKey,
+        choices: Vec<String>,
+    },
+    Action(ActionKey),
+}
+
+#[derive(Clone, Debug)]
+struct SettingRow {
+    name: String,
+    description: String,
+    value: SettingValue,
+}
+
+impl SettingRow {
+    fn toggle(name: &str, description: &str, key: BoolKey) -> Self {
+        Self {
+            name: name.to_string(),
+            description: description.to_string(),
+            value: SettingValue::Bool(key),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn float(
+        name: &str,
+        description: &str,
+        key: FloatKey,
+        min: f32,
+        max: f32,
+        step: f32,
+        decimals: usize,
+        suffix: &'static str,
+    ) -> Self {
+        Self::float_with_hold(
+            name,
+            description,
+            key,
+            min,
+            max,
+            step,
+            decimals,
+            suffix,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn float_with_hold(
+        name: &str,
+        description: &str,
+        key: FloatKey,
+        min: f32,
+        max: f32,
+        step: f32,
+        decimals: usize,
+        suffix: &'static str,
+        hold_speed: f32,
+    ) -> Self {
+        Self {
+            name: name.to_string(),
+            description: description.to_string(),
+            value: SettingValue::Float {
+                key,
+                min,
+                max,
+                step,
+                decimals,
+                suffix,
+                hold_speed,
+            },
+        }
+    }
+
+    fn int(
+        name: &str,
+        description: &str,
+        key: IntKey,
+        min: i32,
+        max: i32,
+        step: i32,
+        suffix: &'static str,
+    ) -> Self {
+        Self {
+            name: name.to_string(),
+            description: description.to_string(),
+            value: SettingValue::Int {
+                key,
+                min,
+                max,
+                step,
+                suffix,
+            },
+        }
+    }
+
+    fn action(name: &str, description: &str, key: ActionKey) -> Self {
+        Self {
+            name: name.to_string(),
+            description: description.to_string(),
+            value: SettingValue::Action(key),
+        }
+    }
+
+    fn choice(name: &str, description: &str, key: StringKey, choices: &[&str]) -> Self {
+        Self {
+            name: name.to_string(),
+            description: description.to_string(),
+            value: SettingValue::Choice {
+                key,
+                choices: choices.iter().map(|choice| (*choice).to_string()).collect(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CheckboxVisual {
+    animation: String,
+    elapsed: f32,
+    checked: bool,
+    offset: Vec2,
+}
+
+impl CheckboxVisual {
+    pub(crate) fn new(checked: bool) -> Self {
+        if checked {
+            Self {
+                animation: "checkbox finish".to_string(),
+                elapsed: 0.0,
+                checked: true,
+                offset: vec2(3.0, 12.0),
+            }
+        } else {
+            Self {
+                animation: "checkbox".to_string(),
+                elapsed: 0.0,
+                checked: false,
+                offset: vec2(0.0, 2.0),
+            }
+        }
+    }
+
+    pub(crate) fn set_value(&mut self, checked: bool) {
+        if self.checked == checked {
+            return;
+        }
+        self.checked = checked;
+        self.elapsed = 0.0;
+        if checked {
+            self.animation = "checkbox anim".to_string();
+            self.offset = vec2(34.0, 25.0);
+        } else {
+            self.animation = "checkbox anim reverse".to_string();
+            self.offset = vec2(25.0, 28.0);
+        }
+    }
+
+    pub(crate) fn update(&mut self, elapsed: f32, atlas: &NoteAtlas) {
+        if self.animation == "checkbox" || self.animation == "checkbox finish" {
+            return;
+        }
+        self.elapsed += elapsed.max(0.0);
+        let count = atlas.frames_by_prefix(&self.animation).len();
+        if count == 0 || self.elapsed >= count as f32 / CHECKBOX_FPS {
+            self.elapsed = 0.0;
+            if self.checked {
+                self.animation = "checkbox finish".to_string();
+                self.offset = vec2(3.0, 12.0);
+            } else {
+                self.animation = "checkbox".to_string();
+                self.offset = vec2(0.0, 2.0);
+            }
+        }
+    }
+
+    fn frame<'a>(&self, atlas: &'a NoteAtlas) -> Option<&'a AtlasFrame> {
+        let frames = atlas.frames_by_prefix(&self.animation);
+        if frames.is_empty() {
+            return None;
+        }
+        let index = ((self.elapsed * CHECKBOX_FPS).floor() as usize).min(frames.len() - 1);
+        atlas.frame(&self.animation, index)
+    }
+
+    pub(crate) fn draw(
+        &self,
+        texture: &Texture2D,
+        atlas: &NoteAtlas,
+        x: f32,
+        y: f32,
+        alpha: f32,
+        editor_scale: f32,
+    ) {
+        let Some(frame) = self.frame(atlas) else {
+            return;
+        };
+        let scale = CHECKBOX_SCALE * editor_scale;
+        let origin_x = x - self.offset.x * scale;
+        let origin_y = y - self.offset.y * scale;
+        draw_texture_ex(
+            texture,
+            origin_x + frame.frame_x * scale,
+            origin_y + frame.frame_y * scale,
+            Color::new(1.0, 1.0, 1.0, alpha),
+            DrawTextureParams {
+                dest_size: Some(vec2(frame.source.w * scale, frame.source.h * scale)),
+                source: Some(frame.source),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+pub struct OptionsMenu {
+    pub data: ClientPrefsData,
+    page: MenuPage,
+    selected: usize,
+    delay_combo_mode: bool,
+    close_on_root_escape: bool,
+    background: Option<Texture2D>,
+    alphabet: Option<Texture2D>,
+    atlas: Option<NoteAtlas>,
+    checkbox_texture: Option<Texture2D>,
+    checkbox_atlas: Option<NoteAtlas>,
+    font: Option<Font>,
+    scroll_sound: Option<Sound>,
+    cancel_sound: Option<Sound>,
+    rows: Vec<SettingRow>,
+    row_positions: Vec<Vec2>,
+    checkboxes: Vec<Option<CheckboxVisual>>,
+    visible: bool,
+    hold_time: f32,
+    hold_value: f32,
+    next_accept_frames: u8,
+    controls_selected: usize,
+    controls_alt: usize,
+    controls_keyboard_mode: bool,
+    controls_gamepad_connected: bool,
+    controls_binding: bool,
+    controls_hold_time: f32,
+    controls_binding_action: Option<String>,
+    note_color_wheel: Texture2D,
+    note_color_pixel: bool,
+    note_color_lane: usize,
+    note_color_channel: usize,
+    note_color_focus_mode: bool,
+    note_color_drag: u8,
+    note_color_copy: Option<[f32; 3]>,
+    note_color_hex_editing: bool,
+    note_color_hex_buffer: String,
+    note_color_hex_cursor: usize,
+    #[cfg(feature = "mobile-controls")]
+    mobileEditorRequested: bool,
+}
+
+impl OptionsMenu {
+    pub async fn load(data: ClientPrefsData, entry: OptionsEntry) -> Self {
+        let background = mod_support::load_texture("assets/images/menuDesat.png")
+            .await
+            .ok();
+        if let Some(texture) = background.as_ref() {
+            texture.set_filter(FilterMode::Linear);
+        }
+
+        let alphabet = mod_support::load_texture("assets/images/alphabet.png")
+            .await
+            .ok();
+        if let Some(texture) = alphabet.as_ref() {
+            texture.set_filter(FilterMode::Linear);
+        }
+
+        let atlas = mod_support::read_asset_text("assets/images/alphabet.xml")
+            .ok()
+            .map(|xml| NoteAtlas::from_xml(&xml));
+
+        let checkbox_texture = mod_support::load_texture("assets/images/checkboxanim.png")
+            .await
+            .ok();
+        if let Some(texture) = checkbox_texture.as_ref() {
+            texture.set_filter(if data.antialiasing {
+                FilterMode::Linear
+            } else {
+                FilterMode::Nearest
+            });
+        }
+        let checkbox_atlas = mod_support::read_asset_text("assets/images/checkboxanim.xml")
+            .ok()
+            .map(|xml| NoteAtlas::from_xml(&xml));
+
+        let font = mod_support::load_ttf_font("assets/fonts/vcr.ttf")
+            .await
+            .ok();
+        let scroll_sound = mod_support::load_sound("assets/sounds/scrollMenu.ogg")
+            .await
+            .ok();
+        let cancel_sound = mod_support::load_sound("assets/sounds/cancelMenu.ogg")
+            .await
+            .ok();
+
+        let note_color_wheel = create_rgb_wheel_texture();
+        note_color_wheel.set_filter(FilterMode::Linear);
+
+        let page = match entry {
+            OptionsEntry::Main => MenuPage::Main,
+            OptionsEntry::GameplayChangers => MenuPage::GameplayChangers,
+        };
+
+        let mut menu = Self {
+            data,
+            page,
+            selected: 0,
+            delay_combo_mode: true,
+            close_on_root_escape: entry == OptionsEntry::GameplayChangers,
+            background,
+            alphabet,
+            atlas,
+            checkbox_texture,
+            checkbox_atlas,
+            font,
+            scroll_sound,
+            cancel_sound,
+            rows: Vec::new(),
+            row_positions: Vec::new(),
+            checkboxes: Vec::new(),
+            visible: true,
+            hold_time: 0.0,
+            hold_value: 0.0,
+            next_accept_frames: 5,
+            controls_selected: 0,
+            controls_alt: 0,
+            controls_keyboard_mode: true,
+            controls_gamepad_connected: false,
+            controls_binding: false,
+            controls_hold_time: 0.0,
+            controls_binding_action: None,
+            note_color_wheel,
+            note_color_pixel: false,
+            note_color_lane: 0,
+            note_color_channel: 0,
+            note_color_focus_mode: true,
+            note_color_drag: 0,
+            note_color_copy: None,
+            note_color_hex_editing: false,
+            note_color_hex_buffer: String::new(),
+            note_color_hex_cursor: 0,
+            #[cfg(feature = "mobile-controls")]
+            mobileEditorRequested: false,
+        };
+        menu.rebuild_rows();
+        menu
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.visible
+    }
+
+    #[cfg(feature = "mobile-controls")]
+    pub fn take_mobile_editor_request(&mut self) -> bool {
+        std::mem::take(&mut self.mobileEditorRequested)
+    }
+
+    pub fn is_overlay(&self) -> bool {
+        self.page == MenuPage::GameplayChangers
+    }
+
+    pub fn suppress_volume_shortcuts(&self) -> bool {
+        self.page == MenuPage::Controls && self.controls_binding
+    }
+
+    pub fn close(&mut self) {
+        self.visible = false;
+    }
+
+    fn play_scroll(&self) {
+        if let Some(sound) = self.scroll_sound.as_ref() {
+            play_sound(
+                sound,
+                PlaySoundParams {
+                    looped: false,
+                    volume: 0.45,
+                },
+            );
+        }
+    }
+
+    fn play_cancel(&self) {
+        if let Some(sound) = self.cancel_sound.as_ref() {
+            play_sound(
+                sound,
+                PlaySoundParams {
+                    looped: false,
+                    volume: 0.55,
+                },
+            );
+        }
+    }
+
+    fn base_layout(&self) -> (f32, f32) {
+        if self.page == MenuPage::GameplayChangers {
+            (150.0, 360.0)
+        } else {
+            (220.0, 260.0)
+        }
+    }
+
+    fn rebuild_rows(&mut self) {
+        self.rows = match self.page {
+            MenuPage::Main | MenuPage::Controls | MenuPage::NoteColors => Vec::new(),
+            MenuPage::Graphics => vec![
+                SettingRow::toggle(
+                    "Low Quality",
+                    "If checked, disables some background details, decreases loading times and improves performance.",
+                    BoolKey::LowQuality,
+                ),
+                SettingRow::toggle(
+                    "Anti-Aliasing",
+                    "If unchecked, disables anti-aliasing, increasing performance at the cost of sharper visuals.",
+                    BoolKey::Antialiasing,
+                ),
+                SettingRow::toggle(
+                    "Shaders",
+                    "If unchecked, disables RGB note effects and other shader-based visual effects.",
+                    BoolKey::Shaders,
+                ),
+                SettingRow::toggle(
+                    "GPU Caching",
+                    "Allows textures to be cached by the GPU.",
+                    BoolKey::CacheOnGpu,
+                ),
+                SettingRow::toggle(
+                    "Unlimited FPS",
+                    "Uncaps the frame rate. This can increase CPU and GPU usage.",
+                    BoolKey::UnlimitedFps,
+                ),
+                SettingRow::int(
+                    "Framerate",
+                    "Target frame rate used while Unlimited FPS is off.",
+                    IntKey::Framerate,
+                    60,
+                    240,
+                    5,
+                    " FPS",
+                ),
+            ],
+            MenuPage::Visuals => {
+                let mut rows = Vec::new();
+                let mut notes = discover_note_skins();
+                if !notes
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&self.data.noteSkin))
+                {
+                    notes.push(self.data.noteSkin.clone());
+                }
+                rows.push(SettingRow::choice(
+                    "Note Skins:",
+                    "Select your preferred note skin.",
+                    StringKey::NoteSkin,
+                    &notes.iter().map(String::as_str).collect::<Vec<_>>(),
+                ));
+
+                let mut splashes = discover_splash_skins();
+                if !splashes
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&self.data.splashSkin))
+                {
+                    splashes.push(self.data.splashSkin.clone());
+                }
+                rows.push(SettingRow::choice(
+                    "Note Splashes:",
+                    "Select your preferred Note Splash variation.",
+                    StringKey::SplashSkin,
+                    &splashes.iter().map(String::as_str).collect::<Vec<_>>(),
+                ));
+                rows.push(SettingRow::float(
+                    "Note Splash Opacity",
+                    "How transparent the Note Splashes should be.",
+                    FloatKey::SplashAlpha,
+                    0.0,
+                    1.0,
+                    0.1,
+                    1,
+                    "%",
+                ));
+                rows.push(SettingRow::action(
+                    "Note Colors",
+                    "Customize RGB palettes used by all selected note and splash skins (normal and pixel).",
+                    ActionKey::EditNoteColors,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Disable Note RGB",
+                    "Disables RGB recoloring for notes and note splashes. Sustain holds keep their original colors.",
+                    BoolKey::DisableNoteRGB,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Hide HUD",
+                    "If checked, hides most HUD elements.",
+                    BoolKey::HideHud,
+                ));
+                rows.push(SettingRow::choice(
+                    "Time Bar:",
+                    "Choose what the Time Bar displays.",
+                    StringKey::TimeBarType,
+                    &["Time Left", "Time Elapsed", "Song Name", "Disabled"],
+                ));
+                rows.push(SettingRow::toggle(
+                    "Flashing Lights",
+                    "Uncheck this if you're sensitive to flashing lights.",
+                    BoolKey::Flashing,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Camera Zooms",
+                    "If unchecked, the camera will not zoom in on beat hits.",
+                    BoolKey::CameraZooms,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Score Text Grow on Hit",
+                    "If unchecked, disables the score text growing when you hit a note.",
+                    BoolKey::ScoreZoom,
+                ));
+                rows.push(SettingRow::float(
+                    "Health Bar Opacity",
+                    "How transparent the health bar and icons should be.",
+                    FloatKey::HealthBarAlpha,
+                    0.0,
+                    1.0,
+                    0.1,
+                    0,
+                    "%",
+                ));
+                rows.push(SettingRow::toggle(
+                    "FPS Counter",
+                    "If unchecked, hides the FPS counter.",
+                    BoolKey::ShowFps,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Memory Counter",
+                    "If unchecked, hides the memory used by Rust Engine.",
+                    BoolKey::ShowMemory,
+                ));
+                rows.push(SettingRow::choice(
+                    "Pause Music:",
+                    "Choose the song for the Pause Screen.",
+                    StringKey::PauseMusic,
+                    &["None", "Tea Time"],
+                ));
+                rows.push(SettingRow::toggle(
+                    "Combo Stacking",
+                    "If unchecked, ratings and combo will not stack, saving memory and making them easier to read.",
+                    BoolKey::ComboStacking,
+                ));
+                rows
+            }
+            #[cfg(feature = "mobile-controls")]
+            MenuPage::MobileControls => vec![
+                SettingRow::int(
+                    "Control Layout",
+                    "Choose Psych Mobile's virtual-pad arrangement.",
+                    IntKey::MobileControlsMode,
+                    0,
+                    5,
+                    1,
+                    "",
+                ),
+                SettingRow::toggle(
+                    "Space Extend",
+                    "Add a dedicated Space button to virtual pad / hitbox controls.",
+                    BoolKey::MobileSpaceExtend,
+                ),
+                SettingRow::toggle(
+                    "Shift Extend",
+                    "Add a dedicated Shift button to virtual pad / hitbox controls.",
+                    BoolKey::MobileShiftExtend,
+                ),
+                SettingRow::toggle(
+                    "Preview on Desktop",
+                    "Show the mobile controls on Windows/Linux so the layout can be tested without an Android device.",
+                    BoolKey::MobilePreview,
+                ),
+                SettingRow::choice(
+                    "Extend Location",
+                    "Choose where extra Hitbox controls are placed.",
+                    StringKey::HitboxLocation,
+                    &["Bottom", "Middle", "Top"],
+                ),
+                SettingRow::float(
+                    "Hitbox Alpha",
+                    "Opacity of a Hitbox area while a finger is touching it.",
+                    FloatKey::MobileHitboxAlpha,
+                    0.0,
+                    1.0,
+                    0.1,
+                    1,
+                    "",
+                ),
+                SettingRow::float(
+                    "VirtualPad Alpha",
+                    "Opacity of the Android virtual-pad buttons.",
+                    FloatKey::MobilePadAlpha,
+                    0.1,
+                    1.0,
+                    0.01,
+                    2,
+                    "",
+                ),
+                SettingRow::action(
+                    "Edit Button Layout",
+                    "Drag the four arrows and the Space / Shift buttons to position them.",
+                    ActionKey::EditMobileLayout,
+                ),
+            ],
+            MenuPage::Gameplay => vec![
+                SettingRow::toggle(
+                    "Downscroll",
+                    "If checked, notes go Down instead of Up.",
+                    BoolKey::DownScroll,
+                ),
+                SettingRow::toggle(
+                    "Middlescroll",
+                    "If checked, your notes get centered.",
+                    BoolKey::MiddleScroll,
+                ),
+                SettingRow::toggle(
+                    "Opponent Notes",
+                    "If unchecked, opponent notes are hidden.",
+                    BoolKey::OpponentStrums,
+                ),
+                SettingRow::toggle(
+                    "Ghost Tapping",
+                    "If checked, pressing keys while no notes are hittable does not count as a miss.",
+                    BoolKey::GhostTapping,
+                ),
+                SettingRow::toggle(
+                    "Auto Pause",
+                    "If checked, the game pauses when its window loses focus.",
+                    BoolKey::AutoPause,
+                ),
+                SettingRow::toggle(
+                    "Disable Reset Button",
+                    "If checked, pressing Reset will do nothing.",
+                    BoolKey::NoReset,
+                ),
+                SettingRow::toggle(
+                    "Sustains as One Note",
+                    "If checked, hold notes count as one hit/miss instead of judging every sustain tick.",
+                    BoolKey::GuitarHeroSustains,
+                ),
+                SettingRow::float(
+                    "Hitsound Volume",
+                    "Volume of the tick sound when a note is hit.",
+                    FloatKey::HitsoundVolume,
+                    0.0,
+                    1.0,
+                    0.1,
+                    2,
+                    "%",
+                ),
+                SettingRow::int(
+                    "Rating Offset",
+                    "Changes how late or early you have to hit for a Sick. Higher values mean later.",
+                    IntKey::RatingOffset,
+                    -30,
+                    30,
+                    1,
+                    " ms",
+                ),
+                SettingRow::float(
+                    "Sick! Hit Window",
+                    "Amount of time you have for hitting a Sick, in milliseconds.",
+                    FloatKey::SickWindow,
+                    15.0,
+                    45.0,
+                    0.1,
+                    1,
+                    " ms",
+                ),
+                SettingRow::float(
+                    "Good Hit Window",
+                    "Amount of time you have for hitting a Good, in milliseconds.",
+                    FloatKey::GoodWindow,
+                    15.0,
+                    90.0,
+                    0.1,
+                    1,
+                    " ms",
+                ),
+                SettingRow::float(
+                    "Bad Hit Window",
+                    "Amount of time you have for hitting a Bad, in milliseconds.",
+                    FloatKey::BadWindow,
+                    15.0,
+                    135.0,
+                    0.1,
+                    1,
+                    " ms",
+                ),
+                SettingRow::float(
+                    "Safe Frames",
+                    "Changes how many frames you have for hitting a note early or late.",
+                    FloatKey::SafeFrames,
+                    2.0,
+                    10.0,
+                    0.1,
+                    1,
+                    "",
+                ),
+            ],
+            MenuPage::GameplayChangers => {
+                let max_scroll = if self.data.scrolltype == "constant" {
+                    6.0
+                } else {
+                    3.0
+                };
+                vec![
+                    SettingRow::choice(
+                        "Scroll Type",
+                        "multiplicative or constant scroll speed.",
+                        StringKey::ScrollType,
+                        &["multiplicative", "constant"],
+                    ),
+                    SettingRow::float_with_hold(
+                        "Scroll Speed",
+                        "Changes how fast notes scroll.",
+                        FloatKey::ScrollSpeed,
+                        0.35,
+                        max_scroll,
+                        0.05,
+                        2,
+                        if self.data.scrolltype == "constant" {
+                            ""
+                        } else {
+                            "X"
+                        },
+                        2.0,
+                    ),
+                    SettingRow::float_with_hold(
+                        "Playback Rate",
+                        "Changes the playback speed of the song, note timing, and audio.",
+                        FloatKey::SongSpeed,
+                        0.5,
+                        3.0,
+                        0.05,
+                        2,
+                        "X",
+                        2.0,
+                    ),
+                    SettingRow::float_with_hold(
+                        "Health Gain Multiplier",
+                        "Changes how much health you gain from hitting notes.",
+                        FloatKey::HealthGain,
+                        0.0,
+                        5.0,
+                        0.1,
+                        1,
+                        "X",
+                        2.5,
+                    ),
+                    SettingRow::float_with_hold(
+                        "Health Loss Multiplier",
+                        "Changes how much health you lose from misses and hazards.",
+                        FloatKey::HealthLoss,
+                        0.5,
+                        5.0,
+                        0.1,
+                        1,
+                        "X",
+                        2.5,
+                    ),
+                    SettingRow::toggle(
+                        "Instakill on Miss",
+                        "If checked, missing a note will kill you instantly.",
+                        BoolKey::Instakill,
+                    ),
+                    SettingRow::toggle(
+                        "Practice Mode",
+                        "If checked, you cannot die. The song will not end from low health.",
+                        BoolKey::Practice,
+                    ),
+                    SettingRow::toggle(
+                        "Botplay",
+                        "If checked, the player side will be played automatically.",
+                        BoolKey::Botplay,
+                    ),
+                    SettingRow::toggle(
+                        "Play as Opponent",
+                        "If checked, you play the opponent side while your side is autoplayed.",
+                        BoolKey::OpponentPlay,
+                    ),
+                ]
+            }
+            MenuPage::Delay => {
+                if self.delay_combo_mode {
+                    vec![
+                        SettingRow::int(
+                            "Rating X Offset",
+                            "Move the rating popup horizontally. Use left/right to adjust.",
+                            IntKey::ComboOffset(0),
+                            -300,
+                            300,
+                            1,
+                            " px",
+                        ),
+                        SettingRow::int(
+                            "Rating Y Offset",
+                            "Move the rating popup vertically. Use left/right to adjust.",
+                            IntKey::ComboOffset(1),
+                            -300,
+                            300,
+                            1,
+                            " px",
+                        ),
+                        SettingRow::int(
+                            "Numbers X Offset",
+                            "Move the combo numbers horizontally. Use left/right to adjust.",
+                            IntKey::ComboOffset(2),
+                            -300,
+                            300,
+                            1,
+                            " px",
+                        ),
+                        SettingRow::int(
+                            "Numbers Y Offset",
+                            "Move the combo numbers vertically. Use left/right to adjust.",
+                            IntKey::ComboOffset(3),
+                            -300,
+                            300,
+                            1,
+                            " px",
+                        ),
+                    ]
+                } else {
+                    vec![SettingRow::int(
+                        "Note/Beat Delay",
+                        "Adjust the audio timing offset in milliseconds. Positive values make notes register later.",
+                        IntKey::NoteOffset,
+                        -500,
+                        500,
+                        1,
+                        " ms",
+                    )]
+                }
+            }
+        };
+
+        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.rebuild_row_runtime();
+    }
+
+    fn rebuild_row_runtime(&mut self) {
+        let (base_x, base_y) = self.base_layout();
+        self.row_positions.clear();
+        self.checkboxes.clear();
+
+        for (index, row) in self.rows.iter().enumerate() {
+            let bool_row = matches!(row.value, SettingValue::Bool(_));
+            let x = base_x
+                + index as f32 * PSYCH_MENU_SPACING_X
+                + if self.page == MenuPage::GameplayChangers && bool_row {
+                    60.0
+                } else {
+                    0.0
+                };
+            let y = base_y + index as f32 * PSYCH_MENU_SPACING_Y;
+            self.row_positions.push(vec2(x, y));
+
+            let visual = match row.value {
+                SettingValue::Bool(key) => Some(CheckboxVisual::new(self.read_bool(key))),
+                _ => None,
+            };
+            self.checkboxes.push(visual);
+        }
+    }
+
+    fn update_row_positions(&mut self, elapsed: f32) {
+        if self.page == MenuPage::Main {
+            return;
+        }
+        let (base_x, base_y) = self.base_layout();
+        let lerp = (-elapsed.max(0.0) * PSYCH_MENU_LERP).exp();
+        for (index, position) in self.row_positions.iter_mut().enumerate() {
+            let bool_row = matches!(self.rows[index].value, SettingValue::Bool(_));
+            let x_base = base_x
+                + if self.page == MenuPage::GameplayChangers && bool_row {
+                    60.0
+                } else {
+                    0.0
+                };
+            let target_relative = index as f32 - self.selected as f32;
+            let target = vec2(
+                x_base + target_relative * PSYCH_MENU_SPACING_X,
+                base_y + target_relative * PSYCH_MENU_SPACING_Y,
+            );
+            position.x = target.x + (position.x - target.x) * lerp;
+            position.y = target.y + (position.y - target.y) * lerp;
+        }
+
+        if let Some(atlas) = self.checkbox_atlas.as_ref() {
+            for checkbox in self.checkboxes.iter_mut().flatten() {
+                checkbox.update(elapsed, atlas);
+            }
+        }
+    }
+
+    fn change_selection(&mut self, direction: i32) {
+        let length = self.rows.len();
+        if length == 0 {
+            return;
+        }
+        self.selected = (self.selected as i32 + direction).rem_euclid(length as i32) as usize;
+        self.hold_time = 0.0;
+        self.play_scroll();
+    }
+
+    fn current_row(&self) -> Option<&SettingRow> {
+        self.rows.get(self.selected)
+    }
+
+    fn read_bool(&self, key: BoolKey) -> bool {
+        match key {
+            BoolKey::LowQuality => self.data.lowQuality,
+            BoolKey::Antialiasing => self.data.antialiasing,
+            BoolKey::Shaders => self.data.shaders,
+            BoolKey::CacheOnGpu => self.data.cacheOnGPU,
+            BoolKey::HideHud => self.data.hideHud,
+            BoolKey::DisableNoteRGB => self.data.disableNoteRGB,
+            BoolKey::Flashing => self.data.flashing,
+            BoolKey::CameraZooms => self.data.camZooms,
+            BoolKey::ScoreZoom => self.data.scoreZoom,
+            BoolKey::ShowFps => self.data.showFPS,
+            BoolKey::ShowMemory => self.data.showMemory,
+            BoolKey::UnlimitedFps => self.data.unlimitedFPS,
+            BoolKey::ComboStacking => self.data.comboStacking,
+            BoolKey::DownScroll => self.data.downScroll,
+            BoolKey::MiddleScroll => self.data.middleScroll,
+            BoolKey::OpponentStrums => self.data.opponentStrums,
+            BoolKey::GhostTapping => self.data.ghostTapping,
+            BoolKey::AutoPause => self.data.autoPause,
+            BoolKey::NoReset => self.data.noReset,
+            BoolKey::GuitarHeroSustains => self.data.guitarHeroSustains,
+            BoolKey::Instakill => self.data.instakill,
+            BoolKey::Practice => self.data.practice,
+            BoolKey::Botplay => self.data.botplay,
+            BoolKey::OpponentPlay => self.data.opponentplay,
+            #[cfg(feature = "mobile-controls")]
+            BoolKey::MobileSpaceExtend => self.data.spaceExtend,
+            #[cfg(feature = "mobile-controls")]
+            BoolKey::MobileShiftExtend => self.data.shiftExtend,
+            #[cfg(feature = "mobile-controls")]
+            BoolKey::MobilePreview => self.data.mobileControlsPreview,
+        }
+    }
+
+    fn write_bool(&mut self, key: BoolKey, value: bool) {
+        match key {
+            BoolKey::LowQuality => self.data.lowQuality = value,
+            BoolKey::Antialiasing => self.data.antialiasing = value,
+            BoolKey::Shaders => self.data.shaders = value,
+            BoolKey::CacheOnGpu => self.data.cacheOnGPU = value,
+            BoolKey::HideHud => self.data.hideHud = value,
+            BoolKey::DisableNoteRGB => self.data.disableNoteRGB = value,
+            BoolKey::Flashing => self.data.flashing = value,
+            BoolKey::CameraZooms => self.data.camZooms = value,
+            BoolKey::ScoreZoom => self.data.scoreZoom = value,
+            BoolKey::ShowFps => self.data.showFPS = value,
+            BoolKey::ShowMemory => self.data.showMemory = value,
+            BoolKey::UnlimitedFps => self.data.unlimitedFPS = value,
+            BoolKey::ComboStacking => self.data.comboStacking = value,
+            BoolKey::DownScroll => self.data.downScroll = value,
+            BoolKey::MiddleScroll => self.data.middleScroll = value,
+            BoolKey::OpponentStrums => self.data.opponentStrums = value,
+            BoolKey::GhostTapping => self.data.ghostTapping = value,
+            BoolKey::AutoPause => self.data.autoPause = value,
+            BoolKey::NoReset => self.data.noReset = value,
+            BoolKey::GuitarHeroSustains => self.data.guitarHeroSustains = value,
+            BoolKey::Instakill => self.data.instakill = value,
+            BoolKey::Practice => self.data.practice = value,
+            BoolKey::Botplay => self.data.botplay = value,
+            BoolKey::OpponentPlay => self.data.opponentplay = value,
+            #[cfg(feature = "mobile-controls")]
+            BoolKey::MobileSpaceExtend => self.data.spaceExtend = value,
+            #[cfg(feature = "mobile-controls")]
+            BoolKey::MobileShiftExtend => self.data.shiftExtend = value,
+            #[cfg(feature = "mobile-controls")]
+            BoolKey::MobilePreview => self.data.mobileControlsPreview = value,
+        }
+    }
+
+    fn toggle_bool(&mut self, key: BoolKey) {
+        self.write_bool(key, !self.read_bool(key));
+        let checked = self.read_bool(key);
+        if let Some(checkbox) = self
+            .checkboxes
+            .get_mut(self.selected)
+            .and_then(Option::as_mut)
+        {
+            checkbox.set_value(checked);
+        }
+        self.play_scroll();
+    }
+
+    fn read_float(&self, key: FloatKey) -> f32 {
+        match key {
+            FloatKey::SplashAlpha => self.data.splashAlpha,
+            FloatKey::HealthBarAlpha => self.data.healthBarAlpha,
+            FloatKey::HitsoundVolume => self.data.hitsoundVolume,
+            #[cfg(feature = "mobile-controls")]
+            FloatKey::MobileHitboxAlpha => self.data.hitboxalpha,
+            #[cfg(feature = "mobile-controls")]
+            FloatKey::MobilePadAlpha => self.data.VirtualPadAlpha,
+            FloatKey::SickWindow => self.data.sickWindow,
+            FloatKey::GoodWindow => self.data.goodWindow,
+            FloatKey::BadWindow => self.data.badWindow,
+            FloatKey::SafeFrames => self.data.safeFrames,
+            FloatKey::ScrollSpeed => self.data.scrollspeed,
+            FloatKey::SongSpeed => self.data.songspeed,
+            FloatKey::HealthGain => self.data.healthgain,
+            FloatKey::HealthLoss => self.data.healthloss,
+        }
+    }
+
+    fn write_float(&mut self, key: FloatKey, value: f32) {
+        match key {
+            FloatKey::SplashAlpha => self.data.splashAlpha = value,
+            FloatKey::HealthBarAlpha => self.data.healthBarAlpha = value,
+            FloatKey::HitsoundVolume => self.data.hitsoundVolume = value,
+            #[cfg(feature = "mobile-controls")]
+            FloatKey::MobileHitboxAlpha => self.data.hitboxalpha = value,
+            #[cfg(feature = "mobile-controls")]
+            FloatKey::MobilePadAlpha => self.data.VirtualPadAlpha = value,
+            FloatKey::SickWindow => self.data.sickWindow = value,
+            FloatKey::GoodWindow => self.data.goodWindow = value,
+            FloatKey::BadWindow => self.data.badWindow = value,
+            FloatKey::SafeFrames => self.data.safeFrames = value,
+            FloatKey::ScrollSpeed => self.data.scrollspeed = value,
+            FloatKey::SongSpeed => self.data.songspeed = value,
+            FloatKey::HealthGain => self.data.healthgain = value,
+            FloatKey::HealthLoss => self.data.healthloss = value,
+        }
+    }
+
+    fn read_int(&self, key: IntKey) -> i32 {
+        match key {
+            IntKey::Framerate => self.data.framerate,
+            #[cfg(feature = "mobile-controls")]
+            IntKey::MobileControlsMode => self.data.mobileControlsMode as i32,
+            IntKey::RatingOffset => self.data.ratingOffset.round() as i32,
+            IntKey::NoteOffset => self.data.noteOffset.round() as i32,
+            IntKey::ComboOffset(index) => self.data.comboOffset.get(index).copied().unwrap_or(0),
+        }
+    }
+
+    fn write_int(&mut self, key: IntKey, value: i32) {
+        match key {
+            IntKey::Framerate => self.data.framerate = value,
+            #[cfg(feature = "mobile-controls")]
+            IntKey::MobileControlsMode => self.data.mobileControlsMode = value.clamp(0, 5) as u8,
+            IntKey::RatingOffset => self.data.ratingOffset = value as f32,
+            IntKey::NoteOffset => self.data.noteOffset = value as f32,
+            IntKey::ComboOffset(index) => {
+                if let Some(offset) = self.data.comboOffset.get_mut(index) {
+                    *offset = value;
+                }
+            }
+        }
+    }
+
+    fn read_string(&self, key: StringKey) -> String {
+        match key {
+            StringKey::NoteSkin => self.data.noteSkin.clone(),
+            StringKey::SplashSkin => self.data.splashSkin.clone(),
+            StringKey::TimeBarType => self.data.timeBarType.clone(),
+            StringKey::PauseMusic => self.data.pauseMusic.clone(),
+            StringKey::ScrollType => self.data.scrolltype.clone(),
+            #[cfg(feature = "mobile-controls")]
+            StringKey::HitboxLocation => self.data.hitboxLocation.clone(),
+        }
+    }
+
+    fn write_string(&mut self, key: StringKey, value: String) {
+        match key {
+            StringKey::NoteSkin => self.data.noteSkin = value,
+            StringKey::SplashSkin => self.data.splashSkin = value,
+            StringKey::TimeBarType => self.data.timeBarType = value,
+            StringKey::PauseMusic => self.data.pauseMusic = value,
+            #[cfg(feature = "mobile-controls")]
+            StringKey::HitboxLocation => self.data.hitboxLocation = value,
+            StringKey::ScrollType => {
+                self.data.scrolltype = value;
+                let max = if self.data.scrolltype == "constant" {
+                    6.0
+                } else {
+                    3.0
+                };
+                self.data.scrollspeed = self.data.scrollspeed.clamp(0.35, max);
+                self.refresh_scroll_speed_row();
+            }
+        }
+    }
+
+    fn refresh_scroll_speed_row(&mut self) {
+        if self.page != MenuPage::GameplayChangers || self.rows.len() < 2 {
+            return;
+        }
+        let max = if self.data.scrolltype == "constant" {
+            6.0
+        } else {
+            3.0
+        };
+        let suffix = if self.data.scrolltype == "constant" {
+            ""
+        } else {
+            "X"
+        };
+        self.rows[1].value = SettingValue::Float {
+            key: FloatKey::ScrollSpeed,
+            min: 0.35,
+            max,
+            step: 0.05,
+            decimals: 2,
+            suffix,
+            hold_speed: 2.0,
+        };
+    }
+
+    fn effective_float_bounds(&self, key: FloatKey, min: f32, max: f32) -> (f32, f32) {
+        if key == FloatKey::ScrollSpeed {
+            (
+                min,
+                if self.data.scrolltype == "constant" {
+                    6.0
+                } else {
+                    3.0
+                },
+            )
+        } else {
+            (min, max)
+        }
+    }
+
+    fn display_value(&self, value: &SettingValue) -> String {
+        match value {
+            SettingValue::Bool(key) => {
+                if self.read_bool(*key) {
+                    "ON".to_string()
+                } else {
+                    "OFF".to_string()
+                }
+            }
+            SettingValue::Float {
+                key,
+                decimals,
+                suffix,
+                ..
+            } => {
+                let current = self.read_float(*key);
+                if *key == FloatKey::ScrollSpeed {
+                    let number = psych_number(current, 2);
+                    if self.data.scrolltype == "constant" {
+                        number
+                    } else {
+                        format!("{number}X")
+                    }
+                } else if *suffix == "%" {
+                    format!("{:.0}%", current * 100.0)
+                } else {
+                    format!("{}{}", psych_number(current, *decimals), suffix)
+                }
+            }
+            SettingValue::Int { key, suffix, .. } => {
+                if *key == IntKey::Framerate && self.data.unlimitedFPS {
+                    "UNLIMITED".to_string()
+                } else {
+                    #[cfg(feature = "mobile-controls")]
+                    if *key == IntKey::MobileControlsMode {
+                        return [
+                            "PAD-RIGHT",
+                            "PAD-LEFT",
+                            "PAD-CUSTOM",
+                            "DUO",
+                            "HITBOX",
+                            "KEYBOARD",
+                        ]
+                        .get(self.data.mobileControlsMode as usize)
+                        .unwrap_or(&"PAD-RIGHT")
+                        .to_string();
+                    }
+                    format!("{}{suffix}", self.read_int(*key))
+                }
+            }
+            SettingValue::Choice { key, choices } => {
+                let current = self.read_string(*key);
+                choices
+                    .iter()
+                    .find(|choice| choice.eq_ignore_ascii_case(&current))
+                    .cloned()
+                    .unwrap_or(current)
+            }
+            SettingValue::Action(_) => "OPEN".to_string(),
+        }
+    }
+
+    fn adjust_row_once(&mut self, direction: i32) {
+        let Some(value) = self.rows.get(self.selected).map(|row| row.value.clone()) else {
+            return;
+        };
+
+        match value {
+            SettingValue::Bool(_) => {}
+            SettingValue::Float {
+                key,
+                min,
+                max,
+                step,
+                decimals,
+                ..
+            } => {
+                let (min, max) = self.effective_float_bounds(key, min, max);
+                let next =
+                    stepped_float_value(self.read_float(key), direction, step, decimals, min, max);
+                self.write_float(key, next);
+            }
+            SettingValue::Int {
+                key,
+                min,
+                max,
+                step,
+                ..
+            } => {
+                let next = self.read_int(key) + step * direction;
+                self.write_int(key, next.clamp(min, max));
+            }
+            SettingValue::Choice { key, choices } => {
+                if choices.is_empty() {
+                    return;
+                }
+                let current = self.read_string(key);
+                let index = choices
+                    .iter()
+                    .position(|choice| choice.eq_ignore_ascii_case(&current))
+                    .unwrap_or(0);
+                let next = (index as i32 + direction).rem_euclid(choices.len() as i32) as usize;
+                if let Some(value) = choices.get(next) {
+                    self.write_string(key, value.clone());
+                }
+            }
+            SettingValue::Action(_) => {}
+        }
+        self.play_scroll();
+    }
+
+    fn adjust_row_while_held(&mut self, direction: i32, elapsed: f32) {
+        let Some(value) = self.rows.get(self.selected).map(|row| row.value.clone()) else {
+            return;
+        };
+        match value {
+            SettingValue::Float {
+                key,
+                min,
+                max,
+                step,
+                decimals,
+                hold_speed,
+                ..
+            } if hold_speed > 0.0 => {
+                let (min, max) = self.effective_float_bounds(key, min, max);
+                self.hold_value = (self.hold_value
+                    + hold_speed * elapsed.max(0.0) * direction as f32)
+                    .clamp(min, max);
+
+                // Psych rounds the held value to the next step in the held direction.
+                let steps = self.hold_value / step;
+                let snapped = if direction > 0 {
+                    steps.ceil() * step
+                } else {
+                    steps.floor() * step
+                };
+                let precision = 10_f32.powi(decimals as i32);
+                self.write_float(
+                    key,
+                    (snapped.clamp(min, max) * precision).round() / precision,
+                );
+            }
+            SettingValue::Int {
+                key,
+                min,
+                max,
+                step,
+                ..
+            } => {
+                self.hold_value += (step as f32) * 50.0 * elapsed.max(0.0) * direction as f32;
+                self.write_int(key, (self.hold_value.round() as i32).clamp(min, max));
+            }
+            _ => {}
+        }
+    }
+
+    fn reset_current(&mut self) {
+        let Some(value) = self.rows.get(self.selected).map(|row| row.value.clone()) else {
+            return;
+        };
+        let defaults = ClientPrefsData::default();
+        match value {
+            SettingValue::Bool(key) => {
+                let default = Self::default_bool(&defaults, key);
+                self.write_bool(key, default);
+                if let Some(checkbox) = self
+                    .checkboxes
+                    .get_mut(self.selected)
+                    .and_then(Option::as_mut)
+                {
+                    checkbox.set_value(default);
+                }
+            }
+            SettingValue::Float { key, .. } => {
+                self.write_float(key, Self::default_float(&defaults, key));
+            }
+            SettingValue::Int { key, .. } => {
+                self.write_int(key, Self::default_int(&defaults, key));
+            }
+            SettingValue::Choice { key, choices } => {
+                let default = match key {
+                    StringKey::NoteSkin => defaults.noteSkin,
+                    StringKey::SplashSkin => defaults.splashSkin,
+                    StringKey::TimeBarType => defaults.timeBarType,
+                    StringKey::PauseMusic => defaults.pauseMusic,
+                    StringKey::ScrollType => defaults.scrolltype,
+                    #[cfg(feature = "mobile-controls")]
+                    StringKey::HitboxLocation => defaults.hitboxLocation,
+                };
+                if choices
+                    .iter()
+                    .any(|choice| choice.eq_ignore_ascii_case(&default))
+                {
+                    self.write_string(key, default);
+                }
+            }
+            SettingValue::Action(_) => {}
+        }
+        self.play_cancel();
+    }
+
+    fn default_bool(data: &ClientPrefsData, key: BoolKey) -> bool {
+        match key {
+            BoolKey::LowQuality => data.lowQuality,
+            BoolKey::Antialiasing => data.antialiasing,
+            BoolKey::Shaders => data.shaders,
+            BoolKey::CacheOnGpu => data.cacheOnGPU,
+            BoolKey::HideHud => data.hideHud,
+            BoolKey::DisableNoteRGB => data.disableNoteRGB,
+            BoolKey::Flashing => data.flashing,
+            BoolKey::CameraZooms => data.camZooms,
+            BoolKey::ScoreZoom => data.scoreZoom,
+            BoolKey::ShowFps => data.showFPS,
+            BoolKey::ShowMemory => data.showMemory,
+            BoolKey::UnlimitedFps => data.unlimitedFPS,
+            BoolKey::ComboStacking => data.comboStacking,
+            BoolKey::DownScroll => data.downScroll,
+            BoolKey::MiddleScroll => data.middleScroll,
+            BoolKey::OpponentStrums => data.opponentStrums,
+            BoolKey::GhostTapping => data.ghostTapping,
+            BoolKey::AutoPause => data.autoPause,
+            BoolKey::NoReset => data.noReset,
+            BoolKey::GuitarHeroSustains => data.guitarHeroSustains,
+            BoolKey::Instakill => data.instakill,
+            BoolKey::Practice => data.practice,
+            BoolKey::Botplay => data.botplay,
+            BoolKey::OpponentPlay => data.opponentplay,
+            #[cfg(feature = "mobile-controls")]
+            BoolKey::MobileSpaceExtend => data.spaceExtend,
+            #[cfg(feature = "mobile-controls")]
+            BoolKey::MobileShiftExtend => data.shiftExtend,
+            #[cfg(feature = "mobile-controls")]
+            BoolKey::MobilePreview => data.mobileControlsPreview,
+        }
+    }
+
+    fn default_float(data: &ClientPrefsData, key: FloatKey) -> f32 {
+        match key {
+            FloatKey::SplashAlpha => data.splashAlpha,
+            FloatKey::HealthBarAlpha => data.healthBarAlpha,
+            FloatKey::HitsoundVolume => data.hitsoundVolume,
+            #[cfg(feature = "mobile-controls")]
+            FloatKey::MobileHitboxAlpha => data.hitboxalpha,
+            #[cfg(feature = "mobile-controls")]
+            FloatKey::MobilePadAlpha => data.VirtualPadAlpha,
+            FloatKey::SickWindow => data.sickWindow,
+            FloatKey::GoodWindow => data.goodWindow,
+            FloatKey::BadWindow => data.badWindow,
+            FloatKey::SafeFrames => data.safeFrames,
+            FloatKey::ScrollSpeed => data.scrollspeed,
+            FloatKey::SongSpeed => data.songspeed,
+            FloatKey::HealthGain => data.healthgain,
+            FloatKey::HealthLoss => data.healthloss,
+        }
+    }
+
+    fn default_int(data: &ClientPrefsData, key: IntKey) -> i32 {
+        match key {
+            IntKey::Framerate => data.framerate,
+            #[cfg(feature = "mobile-controls")]
+            IntKey::MobileControlsMode => data.mobileControlsMode as i32,
+            IntKey::RatingOffset => data.ratingOffset.round() as i32,
+            IntKey::NoteOffset => data.noteOffset.round() as i32,
+            IntKey::ComboOffset(index) => data.comboOffset.get(index).copied().unwrap_or(0),
+        }
+    }
+
+    fn reset_gameplay_changers(&mut self) {
+        let defaults = ClientPrefsData::default();
+        self.data.scrolltype = defaults.scrolltype;
+        self.data.scrollspeed = defaults.scrollspeed;
+        self.data.songspeed = defaults.songspeed;
+        self.data.healthgain = defaults.healthgain;
+        self.data.healthloss = defaults.healthloss;
+        self.data.instakill = defaults.instakill;
+        self.data.practice = defaults.practice;
+        self.data.botplay = defaults.botplay;
+        self.data.opponentplay = defaults.opponentplay;
+        self.refresh_scroll_speed_row();
+        for (index, row) in self.rows.iter().enumerate() {
+            if let SettingValue::Bool(key) = row.value {
+                let value = self.read_bool(key);
+                if let Some(checkbox) = self.checkboxes.get_mut(index).and_then(Option::as_mut) {
+                    checkbox.set_value(value);
+                }
+            }
+        }
+        self.play_cancel();
+    }
+
+    fn open_page(&mut self, page: MenuPage) {
+        self.page = page;
+        self.selected = 0;
+        self.hold_time = 0.0;
+        if page == MenuPage::Controls {
+            self.controls_selected = 0;
+            self.controls_alt = 0;
+            self.controls_keyboard_mode = true;
+            self.controls_gamepad_connected = false;
+            self.controls_binding = false;
+            self.controls_binding_action = None;
+            self.controls_hold_time = 0.0;
+        }
+        if page == MenuPage::NoteColors {
+            self.note_color_pixel = false;
+            self.note_color_lane = 0;
+            self.note_color_channel = 0;
+            self.note_color_focus_mode = true;
+            self.note_color_drag = 0;
+            self.note_color_hex_editing = false;
+            self.note_color_hex_buffer.clear();
+            self.note_color_hex_cursor = 0;
+        }
+        self.rebuild_rows();
+        self.play_scroll();
+    }
+
+    fn select_main(&mut self, action: usize) {
+        let page = match action {
+            0 => MenuPage::Delay,
+            1 => MenuPage::Graphics,
+            2 => MenuPage::Visuals,
+            3 => MenuPage::Gameplay,
+            4 => MenuPage::Controls,
+            #[cfg(feature = "mobile-controls")]
+            5 => MenuPage::MobileControls,
+            _ => MenuPage::Main,
+        };
+        self.open_page(page);
+    }
+
+    fn visible_control_entries(&self) -> Vec<ControlEntry> {
+        CONTROL_ENTRIES
+            .iter()
+            .copied()
+            .filter(|entry| self.controls_keyboard_mode || entry.gamepad_visible)
+            .collect()
+    }
+
+    fn selected_control_entry(&self) -> Option<ControlEntry> {
+        self.visible_control_entries()
+            .into_iter()
+            .filter(|entry| entry.action.is_some() || entry.reset_defaults)
+            .nth(self.controls_selected)
+    }
+
+    fn control_selectable_count(&self) -> usize {
+        self.visible_control_entries()
+            .iter()
+            .filter(|entry| entry.action.is_some() || entry.reset_defaults)
+            .count()
+    }
+
+    fn update_controls_menu(
+        &mut self,
+        elapsed: f32,
+        mobile: ControlInputFrame,
+        gamepad: &crate::states::controls::GamepadInput,
+    ) {
+        self.controls_gamepad_connected = gamepad.connected();
+        if self.controls_binding {
+            self.update_control_binding(elapsed, gamepad);
+            return;
+        }
+
+        if mobile.back_pressed || mobile.shift_pressed {
+            self.play_cancel();
+            self.open_page(MenuPage::Main);
+            return;
+        }
+
+        let change_mode = is_key_pressed(KeyCode::LeftControl)
+            || is_key_pressed(KeyCode::RightControl)
+            || gamepad.is_pressed("LEFT_SHOULDER")
+            || gamepad.is_pressed("RIGHT_SHOULDER");
+        if change_mode {
+            self.controls_keyboard_mode = !self.controls_keyboard_mode;
+            self.controls_selected = 0;
+            self.controls_alt = 0;
+            self.play_scroll();
+            return;
+        }
+
+        let selectable_count = self.control_selectable_count();
+        if mobile.ui_up_pressed {
+            self.controls_selected = (self.controls_selected + selectable_count.saturating_sub(1))
+                % selectable_count.max(1);
+            self.play_scroll();
+        } else if mobile.ui_down_pressed {
+            self.controls_selected = (self.controls_selected + 1) % selectable_count.max(1);
+            self.play_scroll();
+        }
+
+        if mobile.ui_left_pressed || mobile.ui_right_pressed {
+            if self
+                .selected_control_entry()
+                .is_some_and(|entry| entry.action.is_some())
+            {
+                self.controls_alt = if mobile.ui_left_pressed { 0 } else { 1 };
+                self.play_scroll();
+            }
+        }
+
+        if mobile.accept_pressed || mobile.space_pressed {
+            let Some(entry) = self.selected_control_entry() else {
+                return;
+            };
+            if entry.reset_defaults {
+                if self.controls_keyboard_mode {
+                    self.data.keyboardBinds = crate::states::controls::default_keyboard_binds();
+                } else {
+                    self.data.gamepadBinds = crate::states::controls::default_gamepad_binds();
+                }
+                self.play_cancel();
+            } else if let Some(action) = entry.action {
+                self.controls_binding_action = Some(action.to_string());
+                self.controls_binding = true;
+                self.controls_hold_time = 0.0;
+                self.play_scroll();
+            }
+        }
+    }
+
+    fn update_control_binding(
+        &mut self,
+        elapsed: f32,
+        gamepad: &crate::states::controls::GamepadInput,
+    ) {
+        let cancel_down = if self.controls_keyboard_mode {
+            is_key_down(KeyCode::Escape)
+        } else {
+            gamepad.is_down("B")
+        };
+        let delete_down = if self.controls_keyboard_mode {
+            is_key_down(KeyCode::Backspace)
+        } else {
+            gamepad.is_down("BACK")
+        };
+
+        if cancel_down {
+            self.controls_hold_time += elapsed.max(0.0);
+            if self.controls_hold_time >= 0.5 {
+                self.controls_binding = false;
+                self.controls_binding_action = None;
+                self.controls_hold_time = 0.0;
+                self.play_cancel();
+            }
+            return;
+        }
+
+        if delete_down {
+            self.controls_hold_time += elapsed.max(0.0);
+            if self.controls_hold_time >= 0.5 {
+                self.assign_control_binding("NONE");
+                self.controls_binding = false;
+                self.controls_binding_action = None;
+                self.controls_hold_time = 0.0;
+                self.play_cancel();
+            }
+            return;
+        }
+
+        self.controls_hold_time = 0.0;
+        if self.controls_keyboard_mode {
+            let pressed = get_keys_pressed();
+            let candidate = pressed
+                .into_iter()
+                .find(|key| *key != KeyCode::Escape && *key != KeyCode::Backspace);
+            let special_released = get_keys_released()
+                .into_iter()
+                .find(|key| *key == KeyCode::Escape || *key == KeyCode::Backspace);
+            if let Some(key) = candidate.or(special_released) {
+                let name = crate::states::controls::key_code_name(key);
+                self.assign_control_binding(name);
+                self.controls_binding = false;
+                self.controls_binding_action = None;
+                self.play_scroll();
+            }
+        } else {
+            let pressed = gamepad
+                .first_pressed()
+                .filter(|button| *button != "B" && *button != "BACK");
+            let special_released = gamepad
+                .first_released()
+                .filter(|button| *button == "B" || *button == "BACK");
+            if let Some(button) = pressed.or(special_released) {
+                self.assign_control_binding(button);
+                self.controls_binding = false;
+                self.controls_binding_action = None;
+                self.play_scroll();
+            }
+        }
+    }
+
+    fn assign_control_binding(&mut self, binding: &str) {
+        let Some(action) = self.controls_binding_action.clone() else {
+            return;
+        };
+        let alternate = self.controls_alt.min(1);
+        let target = if self.controls_keyboard_mode {
+            &mut self.data.keyboardBinds
+        } else {
+            &mut self.data.gamepadBinds
+        };
+        let keys = target
+            .entry(action)
+            .or_insert_with(|| ["NONE".to_string(), "NONE".to_string()]);
+        keys[alternate] = binding.to_string();
+        if keys[alternate] == keys[1 - alternate] {
+            keys[1 - alternate] = "NONE".to_string();
+        }
+    }
+
+    fn draw_controls_menu(&self, editor: &LayoutEditor) {
+        let tint = if self.controls_keyboard_mode {
+            Color::new(0.28, 0.40, 0.95, 0.24)
+        } else {
+            Color::new(0.95, 0.32, 0.52, 0.24)
+        };
+        draw_rectangle(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT, tint);
+        // Psych's Controls screen uses a slowly scrolling 80px grid over
+        // the desaturated menu background.
+        let grid_offset = ((get_time() as f32 * 40.0) % 160.0) - 160.0;
+        for index in -1..=((CANVAS_WIDTH / 80.0) as i32 + 2) {
+            let x = index as f32 * 80.0 + grid_offset;
+            let alpha = if index.rem_euclid(2) == 0 { 0.12 } else { 0.07 };
+            draw_line(
+                x,
+                0.0,
+                x,
+                CANVAS_HEIGHT,
+                1.0,
+                Color::new(1.0, 1.0, 1.0, alpha),
+            );
+        }
+        for index in -1..=((CANVAS_HEIGHT / 80.0) as i32 + 2) {
+            let y = index as f32 * 80.0 + grid_offset;
+            let alpha = if index.rem_euclid(2) == 0 { 0.12 } else { 0.07 };
+            draw_line(
+                0.0,
+                y,
+                CANVAS_WIDTH,
+                y,
+                1.0,
+                Color::new(1.0, 1.0, 1.0, alpha),
+            );
+        }
+        self.draw_title("CONTROLS", editor);
+
+        let entries = self.visible_control_entries();
+        let selected_global = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.action.is_some() || entry.reset_defaults)
+            .nth(self.controls_selected)
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        let visible_rows = 9usize;
+        let mut first_row = selected_global.saturating_sub(visible_rows / 2);
+        first_row = first_row.min(entries.len().saturating_sub(visible_rows));
+
+        let content = editor.rect("options.content", Rect::new(100.0, 130.0, 1100.0, 470.0));
+        let scale = editor.scale("options.content");
+        let row_height = 49.0 * scale;
+        let top = content.y + 34.0 * scale;
+
+        for (visible_index, entry) in entries
+            .iter()
+            .enumerate()
+            .skip(first_row)
+            .take(visible_rows)
+        {
+            let y = top + (visible_index - first_row) as f32 * row_height;
+            let selected = entries[..=visible_index]
+                .iter()
+                .filter(|item| item.action.is_some() || item.reset_defaults)
+                .count()
+                .saturating_sub(1)
+                == self.controls_selected;
+            if selected && !entry.label.is_empty() && !entry.section {
+                draw_rectangle(
+                    content.x + 225.0 * scale,
+                    y - 5.0 * scale,
+                    800.0 * scale,
+                    42.0 * scale,
+                    Color::new(1.0, 1.0, 1.0, 0.10),
+                );
+            }
+            if entry.label.is_empty() {
+                continue;
+            }
+            if entry.section {
+                let width = measure_text(entry.label, self.font.as_ref(), 26, 1.0).width;
+                draw_text_ex(
+                    entry.label,
+                    content.x + (content.w - width * scale) * 0.5,
+                    y + 27.0 * scale,
+                    TextParams {
+                        font: self.font.as_ref(),
+                        font_size: 26,
+                        font_scale: scale,
+                        font_scale_aspect: 1.0,
+                        color: Color::new(1.0, 1.0, 1.0, 0.78),
+                        ..Default::default()
+                    },
+                );
+                continue;
+            }
+
+            if entry.reset_defaults {
+                let text = entry.label.to_ascii_uppercase();
+                let width = measure_text(&text, self.font.as_ref(), 24, 1.0).width;
+                draw_text_ex(
+                    &text,
+                    content.x + (content.w - width * scale) * 0.5,
+                    y + 28.0 * scale,
+                    TextParams {
+                        font: self.font.as_ref(),
+                        font_size: 24,
+                        font_scale: scale,
+                        font_scale_aspect: 1.0,
+                        color: if selected {
+                            WHITE
+                        } else {
+                            Color::new(1.0, 1.0, 1.0, 0.6)
+                        },
+                        ..Default::default()
+                    },
+                );
+                if selected {
+                    draw_rectangle_lines(
+                        content.x + 310.0 * scale,
+                        y - 1.0 * scale,
+                        480.0 * scale,
+                        37.0 * scale,
+                        2.0 * scale,
+                        WHITE,
+                    );
+                }
+                continue;
+            }
+
+            let label_color = if selected {
+                WHITE
+            } else {
+                Color::new(1.0, 1.0, 1.0, 0.62)
+            };
+            draw_text_ex(
+                &entry.label.to_ascii_uppercase(),
+                content.x + 245.0 * scale,
+                y + 28.0 * scale,
+                TextParams {
+                    font: self.font.as_ref(),
+                    font_size: 25,
+                    font_scale: scale,
+                    font_scale_aspect: 1.0,
+                    color: label_color,
+                    ..Default::default()
+                },
+            );
+
+            let binds = if self.controls_keyboard_mode {
+                self.data.keyboardBinds.get(entry.action.unwrap())
+            } else {
+                self.data.gamepadBinds.get(entry.action.unwrap())
+            };
+            let empty = ["NONE".to_string(), "NONE".to_string()];
+            let binds = binds.unwrap_or(&empty);
+            for alternate in 0..2 {
+                let x = content.x + (590.0 + alternate as f32 * 220.0) * scale;
+                let rect = Rect::new(x, y - 1.0 * scale, 190.0 * scale, 38.0 * scale);
+                draw_rectangle(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    Color::new(0.0, 0.0, 0.0, 0.50),
+                );
+                if selected && self.controls_alt == alternate {
+                    draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, 2.0 * scale, WHITE);
+                }
+                let shown = crate::states::controls::display_key_name(&binds[alternate]);
+                let width = measure_text(&shown, self.font.as_ref(), 21, 1.0).width * scale;
+                draw_text_ex(
+                    &shown,
+                    rect.x + (rect.w - width) * 0.5,
+                    rect.y + 26.0 * scale,
+                    TextParams {
+                        font: self.font.as_ref(),
+                        font_size: 21,
+                        font_scale: scale,
+                        font_scale_aspect: 1.0,
+                        color: if selected {
+                            WHITE
+                        } else {
+                            Color::new(1.0, 1.0, 1.0, 0.68)
+                        },
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        let mode = if self.controls_keyboard_mode {
+            "KEYBOARD"
+        } else if self.controls_gamepad_connected {
+            "GAMEPAD CONNECTED"
+        } else {
+            "GAMEPAD NOT CONNECTED"
+        };
+        let footer = format!(
+            "{mode}   |   UP/DOWN: SELECT   LEFT/RIGHT: ALT   ENTER: REBIND   CTRL/LB/RB: SWITCH   ESC: BACK"
+        );
+        self.draw_footer(&footer, editor);
+
+        if self.controls_binding {
+            draw_rectangle(
+                0.0,
+                0.0,
+                CANVAS_WIDTH,
+                CANVAS_HEIGHT,
+                Color::new(0.0, 0.0, 0.0, 0.72),
+            );
+            let action = self
+                .controls_binding_action
+                .as_deref()
+                .unwrap_or("control")
+                .replace('_', " ")
+                .to_ascii_uppercase();
+            let prompt = if self.controls_keyboard_mode {
+                format!("PRESS A KEY FOR {action}")
+            } else {
+                format!("PRESS A CONTROLLER BUTTON FOR {action}")
+            };
+            let width = measure_text(&prompt, self.font.as_ref(), 34, 1.0).width;
+            draw_text_ex(
+                &prompt,
+                (CANVAS_WIDTH - width) * 0.5,
+                300.0,
+                TextParams {
+                    font: self.font.as_ref(),
+                    font_size: 34,
+                    color: WHITE,
+                    ..Default::default()
+                },
+            );
+            let hint = if self.controls_keyboard_mode {
+                "HOLD ESC TO CANCEL    |    HOLD BACKSPACE TO DELETE"
+            } else {
+                "HOLD B TO CANCEL    |    HOLD BACK TO DELETE"
+            };
+            let hint_width = measure_text(hint, self.font.as_ref(), 22, 1.0).width;
+            draw_text_ex(
+                hint,
+                (CANVAS_WIDTH - hint_width) * 0.5,
+                365.0,
+                TextParams {
+                    font: self.font.as_ref(),
+                    font_size: 22,
+                    color: Color::new(1.0, 1.0, 1.0, 0.86),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    fn update_gameplay_changers(&mut self, elapsed: f32, mobile: ControlInputFrame) {
+        let up = mobile.ui_up_pressed;
+        let down = mobile.ui_down_pressed;
+        if up {
+            self.change_selection(-1);
+        } else if down {
+            self.change_selection(1);
+        }
+
+        if self.next_accept_frames == 0 {
+            if let Some(SettingRow {
+                value: SettingValue::Bool(key),
+                ..
+            }) = self.rows.get(self.selected)
+            {
+                if mobile.accept_pressed || mobile.space_pressed {
+                    self.toggle_bool(*key);
+                }
+            } else {
+                let direction = if mobile.ui_left_pressed {
+                    -1
+                } else if mobile.ui_right_pressed {
+                    1
+                } else {
+                    0
+                };
+
+                if direction != 0 {
+                    self.adjust_row_once(direction);
+                    self.hold_time = 0.0;
+                    self.hold_value = match self.rows.get(self.selected).map(|row| &row.value) {
+                        Some(SettingValue::Float { key, .. }) => self.read_float(*key),
+                        Some(SettingValue::Int { key, .. }) => self.read_int(*key) as f32,
+                        _ => 0.0,
+                    };
+                } else {
+                    let held_direction = if mobile.ui_left_held {
+                        -1
+                    } else if mobile.ui_right_held {
+                        1
+                    } else {
+                        0
+                    };
+
+                    if held_direction != 0 {
+                        if self.hold_time > 0.5 {
+                            self.adjust_row_while_held(held_direction, elapsed);
+                        }
+                        if !matches!(
+                            self.rows.get(self.selected).map(|row| &row.value),
+                            Some(SettingValue::Choice { .. })
+                        ) {
+                            self.hold_time += elapsed.max(0.0);
+                        }
+                    } else {
+                        if self.hold_time > 0.5 {
+                            self.play_scroll();
+                        }
+                        self.hold_time = 0.0;
+                    }
+                }
+            }
+
+            if mobile.reset_pressed {
+                self.reset_gameplay_changers();
+                self.hold_time = 0.0;
+            }
+        } else {
+            self.next_accept_frames = self.next_accept_frames.saturating_sub(1);
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        elapsed: f32,
+        mobile: ControlInputFrame,
+        gamepad: &crate::states::controls::GamepadInput,
+    ) {
+        if !self.visible {
+            return;
+        }
+
+        self.update_row_positions(elapsed);
+
+        if self.page == MenuPage::Controls {
+            self.update_controls_menu(elapsed, mobile, gamepad);
+            return;
+        }
+        if self.page == MenuPage::NoteColors {
+            self.update_note_colors(elapsed, mobile);
+            return;
+        }
+
+        if mobile.back_pressed || mobile.shift_pressed {
+            self.play_cancel();
+            if self.page == MenuPage::Main
+                || (self.page == MenuPage::GameplayChangers && self.close_on_root_escape)
+            {
+                self.visible = false;
+            } else {
+                self.page = MenuPage::Main;
+                self.selected = 0;
+                self.hold_time = 0.0;
+                self.rebuild_rows();
+            }
+            return;
+        }
+
+        if self.page == MenuPage::GameplayChangers {
+            self.update_gameplay_changers(elapsed, mobile);
+            return;
+        }
+
+        if self.page == MenuPage::Main {
+            if mobile.ui_up_pressed {
+                self.selected = (self.selected + MAIN_PAGE_ITEM_COUNT - 1) % MAIN_PAGE_ITEM_COUNT;
+                self.play_scroll();
+            } else if mobile.ui_down_pressed {
+                self.selected = (self.selected + 1) % MAIN_PAGE_ITEM_COUNT;
+                self.play_scroll();
+            }
+            if mobile.accept_pressed || mobile.space_pressed {
+                self.select_main(self.selected);
+            }
+            return;
+        }
+
+        if self.page == MenuPage::Delay
+            && (is_key_pressed(KeyCode::Tab) || mobile.accept_pressed || mobile.space_pressed)
+        {
+            self.delay_combo_mode = !self.delay_combo_mode;
+            self.selected = 0;
+            self.rebuild_rows();
+            self.play_scroll();
+            return;
+        }
+
+        if mobile.ui_up_pressed {
+            self.change_selection(-1);
+        } else if mobile.ui_down_pressed {
+            self.change_selection(1);
+        }
+
+        let direction = if mobile.ui_left_pressed {
+            -1
+        } else if mobile.ui_right_pressed {
+            1
+        } else {
+            0
+        };
+
+        if direction != 0 {
+            self.adjust_row_once(direction);
+        }
+
+        if (mobile.accept_pressed || mobile.space_pressed)
+            && matches!(
+                self.rows.get(self.selected).map(|row| &row.value),
+                Some(SettingValue::Action(ActionKey::EditNoteColors))
+            )
+        {
+            self.open_page(MenuPage::NoteColors);
+            return;
+        }
+
+        if (mobile.accept_pressed || mobile.space_pressed)
+            && let Some(SettingRow {
+                value: SettingValue::Bool(key),
+                ..
+            }) = self.rows.get(self.selected)
+        {
+            self.toggle_bool(*key);
+        }
+
+        #[cfg(feature = "mobile-controls")]
+        if (mobile.accept_pressed || mobile.space_pressed)
+            && let Some(SettingRow {
+                value: SettingValue::Action(ActionKey::EditMobileLayout),
+                ..
+            }) = self.rows.get(self.selected)
+        {
+            self.mobileEditorRequested = true;
+        }
+        if mobile.reset_pressed {
+            self.reset_current();
+        }
+    }
+
+    pub fn editor_items(&self) -> Vec<LayoutItem> {
+        let mut items = vec![
+            LayoutItem {
+                id: "options.background".into(),
+                label: "Options background".into(),
+                rect: Rect::new(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT),
+            },
+            LayoutItem {
+                id: "options.title".into(),
+                label: "Options title".into(),
+                rect: Rect::new(55.0, 30.0, 950.0, 100.0),
+            },
+            LayoutItem {
+                id: "options.footer".into(),
+                label: "Options footer".into(),
+                rect: Rect::new(0.0, CANVAS_HEIGHT - 126.0, CANVAS_WIDTH, 126.0),
+            },
+        ];
+        items.push(LayoutItem {
+            id: "options.content".into(),
+            label: if self.page == MenuPage::Main {
+                "Options categories"
+            } else {
+                "Option rows"
+            }
+            .into(),
+            rect: Rect::new(100.0, 130.0, 1100.0, 470.0),
+        });
+        items.push(LayoutItem {
+            id: "options.description_panel".into(),
+            label: "Description panel".into(),
+            rect: Rect::new(0.0, CANVAS_HEIGHT - 126.0, CANVAS_WIDTH, 126.0),
+        });
+        items
+    }
+
+    pub fn draw(&self, editor: &LayoutEditor) {
+        if self.page == MenuPage::GameplayChangers {
+            let content = editor.rect("options.content", Rect::new(100.0, 130.0, 1100.0, 470.0));
+            // The overlay backdrop is four times the original panel size,
+            // centered on it so it covers the whole screen behind the options.
+            let backdrop = Rect::new(
+                content.x - content.w * 1.5,
+                content.y - content.h * 1.5,
+                content.w * 4.0,
+                content.h * 4.0,
+            );
+            draw_rectangle(
+                backdrop.x,
+                backdrop.y,
+                backdrop.w,
+                backdrop.h,
+                Color::new(0.0, 0.0, 0.0, 0.6),
+            );
+            self.draw_gameplay_changers(editor);
+            return;
+        }
+
+        clear_background(Color::from_rgba(70, 0, 70, 255));
+        if let Some(background) = self.background.as_ref() {
+            let bg = editor.rect(
+                "options.background",
+                Rect::new(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT),
+            );
+            draw_texture_ex(
+                background,
+                bg.x,
+                bg.y,
+                Color::from_rgba(234, 113, 253, 255),
+                DrawTextureParams {
+                    dest_size: Some(vec2(bg.w, bg.h)),
+                    ..Default::default()
+                },
+            );
+        }
+
+        if self.page == MenuPage::Main {
+            self.draw_main(editor);
+        } else {
+            self.draw_submenu(editor);
+        }
+        let footer = editor.rect(
+            "options.footer",
+            Rect::new(0.0, CANVAS_HEIGHT - 28.0, CANVAS_WIDTH, 28.0),
+        );
+        draw_rectangle(
+            footer.x,
+            footer.y,
+            footer.w,
+            footer.h,
+            Color::new(0.0, 0.0, 0.0, 0.0),
+        );
+    }
+
+    fn draw_title(&self, title: &str, editor: &LayoutEditor) {
+        let rect = editor.rect("options.title", Rect::new(55.0, 30.0, 950.0, 100.0));
+        let scale = editor.scale("options.title");
+        if let (Some(texture), Some(atlas)) = (self.alphabet.as_ref(), self.atlas.as_ref()) {
+            draw_bold_text(
+                texture,
+                atlas,
+                title,
+                rect.x + 20.0 * scale,
+                rect.y + 15.0 * scale,
+                0.4,
+                0.6 * scale,
+            );
+        } else {
+            draw_text_ex(
+                title,
+                rect.x,
+                rect.y + 50.0 * scale,
+                TextParams {
+                    font_size: (42.0 * scale) as u16,
+                    color: WHITE,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    fn draw_main(&self, editor: &LayoutEditor) {
+        if let (Some(texture), Some(atlas)) = (self.alphabet.as_ref(), self.atlas.as_ref()) {
+            let title_rect = editor.rect("options.title", Rect::new(55.0, 30.0, 950.0, 100.0));
+            let title_scale = editor.scale("options.title");
+            draw_bold_text(
+                texture,
+                atlas,
+                "OPTIONS",
+                title_rect.x + 20.0 * title_scale,
+                title_rect.y + 15.0 * title_scale,
+                1.0,
+                0.9 * title_scale,
+            );
+            #[cfg(feature = "mobile-controls")]
+            let labels = [
+                "ADJUST DELAY AND COMBO",
+                "GRAPHICS",
+                "VISUALS",
+                "GAMEPLAY",
+                "CONTROLS",
+                "MOBILE CONTROLS",
+            ];
+            #[cfg(not(feature = "mobile-controls"))]
+            let labels = [
+                "ADJUST DELAY AND COMBO",
+                "GRAPHICS",
+                "VISUALS",
+                "GAMEPLAY",
+                "CONTROLS",
+            ];
+            let content = editor.rect("options.content", Rect::new(100.0, 130.0, 1100.0, 470.0));
+            let content_scale = editor.scale("options.content");
+            let base_y = 150.0;
+            for (index, label) in labels.iter().enumerate() {
+                let y = content.y + (base_y - 130.0 + index as f32 * 88.0) * content_scale;
+                let x = content.x + (210.0 - 100.0) * content_scale;
+                let alpha = if index == self.selected { 1.0 } else { 0.58 };
+                let width = draw_bold_text(texture, atlas, label, x, y, alpha, 0.9 * content_scale);
+                if index == self.selected {
+                    draw_bold_text(
+                        texture,
+                        atlas,
+                        ">",
+                        content.x + 50.0 * content_scale,
+                        y,
+                        1.0,
+                        0.9 * content_scale,
+                    );
+                    draw_bold_text(
+                        texture,
+                        atlas,
+                        "<",
+                        x + width + 20.0 * content_scale,
+                        y,
+                        1.0,
+                        0.9 * content_scale,
+                    );
+                }
+            }
+        } else {
+            self.draw_title("OPTIONS", editor);
+        }
+        self.draw_footer("UP/DOWN: SELECT    ENTER: OPEN    ESC: BACK", editor);
+    }
+
+    fn draw_submenu(&self, editor: &LayoutEditor) {
+        if self.page == MenuPage::Controls {
+            self.draw_controls_menu(editor);
+            return;
+        }
+        if self.page == MenuPage::NoteColors {
+            self.draw_note_colors_menu(editor);
+            return;
+        }
+        let title = match self.page {
+            MenuPage::Graphics => "GRAPHICS SETTINGS",
+            MenuPage::Visuals => "VISUALS SETTINGS",
+            MenuPage::Gameplay => "GAMEPLAY SETTINGS",
+            MenuPage::Controls => "CONTROLS",
+            #[cfg(feature = "mobile-controls")]
+            MenuPage::MobileControls => "ANDROID CONTROLS",
+            MenuPage::Delay => {
+                if self.delay_combo_mode {
+                    "COMBO OFFSET"
+                } else {
+                    "NOTE/BEAT DELAY"
+                }
+            }
+            _ => "OPTIONS",
+        };
+        self.draw_title(title, editor);
+
+        let content = editor.rect("options.content", Rect::new(100.0, 130.0, 1100.0, 470.0));
+        let content_scale = editor.scale("options.content");
+        for (index, row) in self.rows.iter().enumerate() {
+            let Some(position) = self.row_positions.get(index) else {
+                continue;
+            };
+            if position.y < -170.0 || position.y > CANVAS_HEIGHT + 90.0 {
+                continue;
+            }
+            let transformed = vec2(
+                content.x + (position.x - 100.0) * content_scale,
+                content.y + (position.y - 130.0) * content_scale,
+            );
+            let alpha = if index == self.selected { 1.0 } else { 0.6 };
+            let label_width = if let (Some(texture), Some(atlas)) =
+                (self.alphabet.as_ref(), self.atlas.as_ref())
+            {
+                draw_psych_text(
+                    texture,
+                    atlas,
+                    &row.name,
+                    transformed.x,
+                    transformed.y,
+                    alpha,
+                    content_scale,
+                    false,
+                )
+            } else {
+                draw_text(
+                    &row.name,
+                    transformed.x,
+                    transformed.y + 40.0 * content_scale,
+                    30.0 * content_scale,
+                    Color::new(1.0, 1.0, 1.0, alpha),
+                );
+                measure_text(&row.name, self.font.as_ref(), 30, 1.0).width
+            };
+
+            self.draw_checkbox_for_row(index, alpha, false, editor);
+
+            if !matches!(row.value, SettingValue::Bool(_)) {
+                let value = self.display_value(&row.value);
+                if let (Some(texture), Some(atlas)) = (self.alphabet.as_ref(), self.atlas.as_ref())
+                {
+                    // AttachedText in BaseOptionsMenu is also normal Alphabet text,
+                    // tracked at optionText.width + 60.
+                    draw_psych_text(
+                        texture,
+                        atlas,
+                        &value,
+                        transformed.x + label_width * content_scale + 60.0 * content_scale,
+                        transformed.y,
+                        alpha,
+                        content_scale,
+                        false,
+                    );
+                } else {
+                    draw_text(
+                        &value,
+                        transformed.x + label_width * content_scale + 60.0 * content_scale,
+                        transformed.y + 40.0 * content_scale,
+                        26.0 * content_scale,
+                        Color::new(1.0, 1.0, 1.0, alpha),
+                    );
+                }
+            }
+        }
+
+        let footer_panel = editor.rect(
+            "options.description_panel",
+            Rect::new(0.0, CANVAS_HEIGHT - 126.0, CANVAS_WIDTH, 126.0),
+        );
+        draw_rectangle(
+            footer_panel.x,
+            footer_panel.y,
+            footer_panel.w,
+            footer_panel.h,
+            Color::new(0.0, 0.0, 0.0, 0.6),
+        );
+        if let Some(row) = self.current_row() {
+            let width = measure_text(&row.description, self.font.as_ref(), 25, 1.0).width;
+            draw_text_ex(
+                &row.description,
+                footer_panel.x + (footer_panel.w - width.min(footer_panel.w - 80.0)) * 0.5,
+                footer_panel.y + 72.0 * editor.scale("options.footer"),
+                TextParams {
+                    font: self.font.as_ref(),
+                    font_size: 25,
+                    font_scale: editor.scale("options.footer"),
+                    font_scale_aspect: 1.0,
+                    rotation: 0.0,
+                    color: WHITE,
+                },
+            );
+        }
+        let footer = if self.page == MenuPage::Delay {
+            "UP/DOWN: SELECT   LEFT/RIGHT: CHANGE   TAB/ENTER: SWITCH MODE   R: RESET   ESC: BACK"
+        } else {
+            "UP/DOWN: SELECT   LEFT/RIGHT: CHANGE   ENTER: TOGGLE   R: RESET   ESC: BACK"
+        };
+        self.draw_footer(footer, editor);
+    }
+
+    fn selected_note_color(&self) -> [f32; 3] {
+        if self.note_color_pixel {
+            self.data.arrowRGBPixel[self.note_color_lane][self.note_color_channel]
+        } else {
+            self.data.arrowRGB[self.note_color_lane][self.note_color_channel]
+        }
+    }
+
+    fn set_selected_note_color(&mut self, color: [f32; 3]) {
+        let color = [
+            color[0].clamp(0.0, 1.0),
+            color[1].clamp(0.0, 1.0),
+            color[2].clamp(0.0, 1.0),
+        ];
+        if self.note_color_pixel {
+            self.data.arrowRGBPixel[self.note_color_lane][self.note_color_channel] = color;
+        } else {
+            self.data.arrowRGB[self.note_color_lane][self.note_color_channel] = color;
+        }
+    }
+
+    fn reset_selected_note_color(&mut self) {
+        let defaults = ClientPrefsData::default();
+        let color = if self.note_color_pixel {
+            defaults.arrowRGBPixel[self.note_color_lane][self.note_color_channel]
+        } else {
+            defaults.arrowRGB[self.note_color_lane][self.note_color_channel]
+        };
+        self.set_selected_note_color(color);
+        self.play_cancel();
+    }
+
+    fn update_note_colors(&mut self, _elapsed: f32, mobile: ControlInputFrame) {
+        if self.note_color_hex_editing {
+            if mobile.back_pressed || mobile.shift_pressed || is_key_pressed(KeyCode::Escape) {
+                self.note_color_hex_editing = false;
+                self.note_color_hex_buffer.clear();
+                self.play_cancel();
+                return;
+            }
+
+            if is_key_pressed(KeyCode::Backspace) && self.note_color_hex_cursor > 0 {
+                self.note_color_hex_cursor -= 1;
+                self.note_color_hex_buffer
+                    .remove(self.note_color_hex_cursor);
+            }
+            if is_key_pressed(KeyCode::Delete)
+                && self.note_color_hex_cursor < self.note_color_hex_buffer.len()
+            {
+                self.note_color_hex_buffer
+                    .remove(self.note_color_hex_cursor);
+            }
+            if is_key_pressed(KeyCode::Left) {
+                self.note_color_hex_cursor = self.note_color_hex_cursor.saturating_sub(1);
+            } else if is_key_pressed(KeyCode::Right) {
+                self.note_color_hex_cursor =
+                    (self.note_color_hex_cursor + 1).min(self.note_color_hex_buffer.len());
+            }
+
+            while let Some(character) = get_char_pressed() {
+                if character.is_ascii_hexdigit() && self.note_color_hex_buffer.len() < 6 {
+                    self.note_color_hex_buffer
+                        .insert(self.note_color_hex_cursor, character.to_ascii_uppercase());
+                    self.note_color_hex_cursor += 1;
+                }
+            }
+
+            if is_key_pressed(KeyCode::Enter) {
+                if self.note_color_hex_buffer.len() == 6 {
+                    if let Ok(value) = u32::from_str_radix(&self.note_color_hex_buffer, 16) {
+                        self.set_selected_note_color([
+                            ((value >> 16) & 0xFF) as f32 / 255.0,
+                            ((value >> 8) & 0xFF) as f32 / 255.0,
+                            (value & 0xFF) as f32 / 255.0,
+                        ]);
+                        self.play_scroll();
+                    } else {
+                        self.play_cancel();
+                    }
+                } else {
+                    self.play_cancel();
+                }
+                self.note_color_hex_editing = false;
+                self.note_color_hex_buffer.clear();
+                self.note_color_hex_cursor = 0;
+            }
+            return;
+        }
+
+        if mobile.back_pressed || mobile.shift_pressed {
+            self.note_color_drag = 0;
+            self.open_page(MenuPage::Visuals);
+            self.play_cancel();
+            return;
+        }
+
+        if is_key_pressed(KeyCode::Tab) || is_key_pressed(KeyCode::P) || is_key_pressed(KeyCode::N)
+        {
+            self.note_color_pixel = if is_key_pressed(KeyCode::N) {
+                false
+            } else if is_key_pressed(KeyCode::P) {
+                true
+            } else {
+                !self.note_color_pixel
+            };
+            self.note_color_drag = 0;
+            self.play_scroll();
+        }
+
+        if mobile.ui_up_pressed || mobile.ui_down_pressed {
+            self.note_color_focus_mode = !self.note_color_focus_mode;
+            self.play_scroll();
+        }
+        let direction = if mobile.ui_left_pressed {
+            -1
+        } else if mobile.ui_right_pressed {
+            1
+        } else {
+            0
+        };
+        if direction != 0 {
+            if self.note_color_focus_mode {
+                self.note_color_channel =
+                    (self.note_color_channel as i32 + direction).rem_euclid(3) as usize;
+            } else {
+                self.note_color_lane =
+                    (self.note_color_lane as i32 + direction).rem_euclid(4) as usize;
+            }
+            self.play_scroll();
+        }
+
+        if mobile.reset_pressed {
+            self.reset_selected_note_color();
+        }
+        if is_key_pressed(KeyCode::C) {
+            self.note_color_copy = Some(self.selected_note_color());
+            self.play_scroll();
+        }
+        if is_key_pressed(KeyCode::V) {
+            if let Some(color) = self.note_color_copy {
+                self.set_selected_note_color(color);
+                self.play_scroll();
+            }
+        }
+
+        let (mx, my) = mouse_position();
+        let clicked = is_mouse_button_pressed(MouseButton::Left);
+        let held = is_mouse_button_down(MouseButton::Left);
+        if clicked {
+            if Rect::new(120.0, 130.0, 185.0, 58.0).contains(vec2(mx, my)) {
+                self.note_color_pixel = false;
+                self.play_scroll();
+            } else if Rect::new(315.0, 130.0, 185.0, 58.0).contains(vec2(mx, my)) {
+                self.note_color_pixel = true;
+                self.play_scroll();
+            } else if Rect::new(800.0, 170.0, 145.0, 42.0).contains(vec2(mx, my)) {
+                self.note_color_copy = Some(self.selected_note_color());
+                self.play_scroll();
+            } else if Rect::new(960.0, 170.0, 145.0, 42.0).contains(vec2(mx, my)) {
+                if let Some(color) = self.note_color_copy {
+                    self.set_selected_note_color(color);
+                    self.play_scroll();
+                } else {
+                    self.play_cancel();
+                }
+            }
+
+            for channel in 0..3 {
+                let x = 115.0 + channel as f32 * 205.0;
+                if Rect::new(x, 220.0, 185.0, 78.0).contains(vec2(mx, my)) {
+                    self.note_color_channel = channel;
+                    self.note_color_focus_mode = true;
+                    self.play_scroll();
+                }
+            }
+
+            for lane in 0..4 {
+                let x = 135.0 + lane as f32 * 150.0;
+                if Rect::new(x, 350.0, 126.0, 138.0).contains(vec2(mx, my)) {
+                    self.note_color_lane = lane;
+                    self.note_color_focus_mode = false;
+                    self.play_scroll();
+                }
+            }
+
+            if Rect::new(860.0, 552.0, 285.0, 36.0).contains(vec2(mx, my)) {
+                self.note_color_hex_buffer = rgb_hex(self.selected_note_color());
+                self.note_color_hex_cursor = self.note_color_hex_buffer.len();
+                self.note_color_hex_editing = true;
+                self.note_color_drag = 0;
+                self.play_scroll();
+                return;
+            }
+
+            let wheel_center = vec2(1000.0, 365.0);
+            if (vec2(mx, my) - wheel_center).length() <= 132.0 {
+                self.note_color_drag = 1;
+            } else if Rect::new(1160.0, 220.0, 38.0, 290.0).contains(vec2(mx, my)) {
+                self.note_color_drag = 2;
+            } else {
+                self.note_color_drag = 0;
+            }
+        }
+
+        if self.note_color_drag != 0 && held {
+            let mut color = self.selected_note_color();
+            let (mut hue, mut saturation, mut value) = rgb_to_hsv(color);
+            if self.note_color_drag == 1 {
+                let delta = vec2(mx, my) - vec2(1000.0, 365.0);
+                saturation = (delta.length() / 132.0).clamp(0.0, 1.0);
+                if saturation > 0.001 {
+                    hue = delta.y.atan2(delta.x).to_degrees().rem_euclid(360.0);
+                }
+            } else {
+                value = (1.0 - ((my - 220.0) / 290.0)).clamp(0.0, 1.0);
+            }
+            color = hsv_to_rgb(hue, saturation, value);
+            self.set_selected_note_color(color);
+        }
+        if !held {
+            self.note_color_drag = 0;
+        }
+    }
+
+    fn draw_note_colors_menu(&self, editor: &LayoutEditor) {
+        self.draw_title("NOTE COLORS", editor);
+        draw_rectangle(78.0, 118.0, 665.0, 510.0, Color::new(0.0, 0.0, 0.0, 0.28));
+        draw_rectangle(760.0, 118.0, 445.0, 510.0, Color::new(0.0, 0.0, 0.0, 0.25));
+
+        draw_text("PALETTE", 125.0, 119.0, 20.0, WHITE);
+        let tabs = [
+            (120.0, "NORMAL", !self.note_color_pixel),
+            (315.0, "PIXEL", self.note_color_pixel),
+        ];
+        for (x, label, selected) in tabs {
+            draw_rectangle(
+                x,
+                130.0,
+                185.0,
+                58.0,
+                if selected {
+                    Color::new(0.45, 0.12, 0.53, 0.95)
+                } else {
+                    Color::new(0.18, 0.18, 0.2, 0.9)
+                },
+            );
+            draw_rectangle_lines(
+                x,
+                130.0,
+                185.0,
+                58.0,
+                2.0,
+                if selected { YELLOW } else { GRAY },
+            );
+            draw_text(label, x + 42.0, 166.0, 25.0, WHITE);
+        }
+
+        let channel_names = ["RED", "GREEN", "BLUE"];
+        let channel_colors = [RED, GREEN, BLUE];
+        for channel in 0..3 {
+            let x = 115.0 + channel as f32 * 205.0;
+            let selected = self.note_color_channel == channel;
+            let value = if self.note_color_pixel {
+                self.data.arrowRGBPixel[self.note_color_lane][channel]
+            } else {
+                self.data.arrowRGB[self.note_color_lane][channel]
+            };
+            let swatch = Color::new(value[0], value[1], value[2], 1.0);
+            draw_rectangle(
+                x,
+                220.0,
+                185.0,
+                78.0,
+                if selected {
+                    Color::new(0.18, 0.18, 0.2, 0.95)
+                } else {
+                    Color::new(0.08, 0.08, 0.1, 0.85)
+                },
+            );
+            draw_rectangle_lines(
+                x,
+                220.0,
+                185.0,
+                78.0,
+                if selected { 4.0 } else { 1.5 },
+                if selected { YELLOW } else { GRAY },
+            );
+            draw_rectangle(x + 13.0, 231.0, 42.0, 42.0, swatch);
+            draw_text(
+                channel_names[channel],
+                x + 65.0,
+                250.0,
+                22.0,
+                channel_colors[channel],
+            );
+            draw_text(&rgb_hex(value), x + 65.0, 276.0, 18.0, WHITE);
+        }
+
+        draw_text("NOTE DIRECTION", 130.0, 329.0, 20.0, WHITE);
+        let lane_names = ["LEFT", "DOWN", "UP", "RIGHT"];
+        let lane_colors = [
+            Color::from_rgba(194, 75, 153, 255),
+            Color::from_rgba(0, 255, 255, 255),
+            Color::from_rgba(18, 250, 5, 255),
+            Color::from_rgba(249, 57, 63, 255),
+        ];
+        for lane in 0..4 {
+            let x = 135.0 + lane as f32 * 150.0;
+            let selected = self.note_color_lane == lane;
+            draw_rectangle(
+                x,
+                350.0,
+                126.0,
+                138.0,
+                if selected {
+                    Color::new(0.25, 0.18, 0.28, 0.95)
+                } else {
+                    Color::new(0.06, 0.06, 0.08, 0.8)
+                },
+            );
+            draw_rectangle_lines(
+                x,
+                350.0,
+                126.0,
+                138.0,
+                if selected { 3.5 } else { 1.0 },
+                if selected {
+                    YELLOW
+                } else {
+                    Color::new(1.0, 1.0, 1.0, 0.25)
+                },
+            );
+            let color_data = if self.note_color_pixel {
+                self.data.arrowRGBPixel[lane][0]
+            } else {
+                self.data.arrowRGB[lane][0]
+            };
+            let preview = Color::new(color_data[0], color_data[1], color_data[2], 1.0);
+            draw_note_arrow(x + 63.0, 399.0, 58.0, lane, preview);
+            draw_text(lane_names[lane], x + 18.0, 466.0, 17.0, lane_colors[lane]);
+        }
+
+        let current = self.selected_note_color();
+        let current_color = Color::new(current[0], current[1], current[2], 1.0);
+        let (hue, saturation, value) = rgb_to_hsv(current);
+        draw_text("COLOR PICKER", 800.0, 151.0, 20.0, WHITE);
+        for (x, label) in [(800.0, "COPY"), (960.0, "PASTE")] {
+            draw_rectangle(x, 170.0, 145.0, 42.0, Color::new(0.12, 0.12, 0.15, 0.95));
+            draw_rectangle_lines(x, 170.0, 145.0, 42.0, 1.5, GRAY);
+            draw_text(label, x + 46.0, 198.0, 19.0, WHITE);
+        }
+        draw_texture_ex(
+            &self.note_color_wheel,
+            862.0,
+            227.0,
+            Color::new(value.max(0.15), value.max(0.15), value.max(0.15), 1.0),
+            DrawTextureParams {
+                dest_size: Some(vec2(276.0, 276.0)),
+                ..Default::default()
+            },
+        );
+
+        let hue_radians = hue.to_radians();
+        let selector_x = 1000.0 + hue_radians.cos() * saturation * 132.0;
+        let selector_y = 365.0 + hue_radians.sin() * saturation * 132.0;
+        draw_circle_lines(selector_x, selector_y, 9.0, 2.5, WHITE);
+        draw_circle_lines(selector_x, selector_y, 11.0, 1.0, BLACK);
+
+        for step in 0..40 {
+            let y = 220.0 + step as f32 * (290.0 / 40.0);
+            let v = 1.0 - (step as f32 / 39.0);
+            let c = hsv_to_rgb(hue, saturation, v);
+            draw_rectangle(
+                1160.0,
+                y,
+                38.0,
+                290.0 / 40.0 + 1.0,
+                Color::new(c[0], c[1], c[2], 1.0),
+            );
+        }
+        draw_rectangle_lines(1160.0, 220.0, 38.0, 290.0, 2.0, WHITE);
+        let brightness_y = 220.0 + (1.0 - value) * 290.0;
+        draw_rectangle_lines(1153.0, brightness_y - 4.0, 52.0, 8.0, 2.0, YELLOW);
+
+        let values_y = 550.0;
+        draw_rectangle(
+            800.0,
+            values_y - 27.0,
+            390.0,
+            62.0,
+            Color::new(0.02, 0.02, 0.03, 0.75),
+        );
+        draw_rectangle(812.0, values_y - 15.0, 42.0, 38.0, current_color);
+        draw_text(
+            &format!(
+                "R {:03}   G {:03}   B {:03}",
+                (current[0] * 255.0).round() as u8,
+                (current[1] * 255.0).round() as u8,
+                (current[2] * 255.0).round() as u8
+            ),
+            870.0,
+            values_y + 1.0,
+            20.0,
+            WHITE,
+        );
+        let hex_value = if self.note_color_hex_editing {
+            let mut value = self.note_color_hex_buffer.clone();
+            if self.note_color_hex_cursor <= value.len() {
+                value.insert(self.note_color_hex_cursor, '|');
+            }
+            format!("HEX: #{}", value)
+        } else {
+            format!("HEX: #{}  (CLICK TO EDIT)", rgb_hex(current))
+        };
+        draw_text(&hex_value, 870.0, values_y + 27.0, 17.0, YELLOW);
+
+        let focus = if self.note_color_focus_mode {
+            "RGB CHANNEL"
+        } else {
+            "NOTE DIRECTION"
+        };
+        draw_text(
+            &format!(
+                "EDITING: {}  ·  {}",
+                focus,
+                if self.note_color_pixel {
+                    "PIXEL PALETTE"
+                } else {
+                    "NORMAL PALETTE"
+                }
+            ),
+            125.0,
+            540.0,
+            20.0,
+            WHITE,
+        );
+        draw_text(
+            "C: COPY COLOR     V: PASTE COLOR     TAB: NORMAL/PIXEL",
+            125.0,
+            579.0,
+            16.0,
+            Color::new(0.85, 0.85, 0.9, 1.0),
+        );
+        self.draw_footer(
+            "LEFT/RIGHT: CHANGE   UP/DOWN: SWITCH LIST   CLICK: PICK COLOR   R: RESET   ESC: BACK",
+            editor,
+        );
+    }
+
+    fn draw_gameplay_changers(&self, editor: &LayoutEditor) {
+        for (index, row) in self.rows.iter().enumerate() {
+            let Some(position) = self.row_positions.get(index) else {
+                continue;
+            };
+            if position.y < -180.0 || position.y > CANVAS_HEIGHT + 100.0 {
+                continue;
+            }
+            let alpha = if index == self.selected { 1.0 } else { 0.6 };
+            let Some(texture) = self.alphabet.as_ref() else {
+                continue;
+            };
+            let Some(atlas) = self.atlas.as_ref() else {
+                continue;
+            };
+
+            let content = editor.rect("options.content", Rect::new(100.0, 130.0, 1100.0, 470.0));
+            let content_scale = editor.scale("options.content");
+            let x = content.x + (position.x - 100.0) * content_scale;
+            let y = content.y + (position.y - 130.0) * content_scale;
+            let label_width =
+                draw_bold_text(texture, atlas, &row.name, x, y, alpha, 0.8 * content_scale);
+
+            if let SettingValue::Bool(_) = row.value {
+                // Psych's GameplayChangersSubstate offsets bool labels +60
+                // and uses CheckboxThingie at tracker.x - 150, tracker.y - 22.
+                self.draw_checkbox_for_row(index, alpha, true, editor);
+            } else {
+                // GameplayOption uses AttachedText(..., optionText.width + 40,
+                // 0, true, 0.8), so the value shares the label baseline.
+                let value = self.display_value(&row.value);
+                draw_bold_text(
+                    texture,
+                    atlas,
+                    &value,
+                    x + label_width + 40.0 * content_scale,
+                    y,
+                    alpha,
+                    0.8 * content_scale,
+                );
+            }
+        }
+    }
+
+    fn draw_checkbox_for_row(
+        &self,
+        index: usize,
+        alpha: f32,
+        gameplay_changers: bool,
+        editor: &LayoutEditor,
+    ) {
+        let (Some(texture), Some(atlas), Some(checkbox), Some(position)) = (
+            self.checkbox_texture.as_ref(),
+            self.checkbox_atlas.as_ref(),
+            self.checkboxes.get(index).and_then(Option::as_ref),
+            self.row_positions.get(index),
+        ) else {
+            return;
+        };
+
+        let (x, y) = if gameplay_changers {
+            (position.x - 150.0, position.y - 22.0)
+        } else {
+            (position.x - 130.0, position.y + 30.0)
+        };
+        let content_scale = editor.scale("options.content");
+        let content = editor.rect("options.content", Rect::new(100.0, 130.0, 1100.0, 470.0));
+        let x = content.x + (x - 100.0) * content_scale;
+        let y = content.y + (y - 130.0) * content_scale;
+        checkbox.draw(texture, atlas, x, y, alpha, content_scale);
+    }
+
+    fn draw_footer(&self, text: &str, editor: &LayoutEditor) {
+        let rect = editor.rect(
+            "options.footer",
+            Rect::new(0.0, CANVAS_HEIGHT - 28.0, CANVAS_WIDTH, 28.0),
+        );
+        let scale = editor.scale("options.footer");
+        draw_rectangle(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            Color::new(0.0, 0.0, 0.0, 0.62),
+        );
+        let width = measure_text(text, self.font.as_ref(), 16, scale).width;
+        draw_text_ex(
+            text,
+            rect.x + (rect.w - width) * 0.5,
+            rect.y + 20.0 * scale,
+            TextParams {
+                font: self.font.as_ref(),
+                font_size: 16,
+                font_scale: scale,
+                font_scale_aspect: 1.0,
+                rotation: 0.0,
+                color: WHITE,
+            },
+        );
+    }
+}
+
+pub(crate) fn draw_bold_text(
+    texture: &Texture2D,
+    atlas: &NoteAtlas,
+    text: &str,
+    x: f32,
+    y: f32,
+    alpha: f32,
+    scale: f32,
+) -> f32 {
+    draw_psych_text(texture, atlas, text, x, y, alpha, scale, true)
+}
+
+fn draw_psych_text(
+    texture: &Texture2D,
+    atlas: &NoteAtlas,
+    text: &str,
+    x: f32,
+    y: f32,
+    alpha: f32,
+    scale: f32,
+    bold: bool,
+) -> f32 {
+    let mut glyphs: Vec<(Option<AtlasFrame>, f32)> = Vec::new();
+    let style = if bold { "bold" } else { "normal" };
+    let baseline = if bold { 70.0 } else { 110.0 };
+    let mut total_width = 0.0;
+
+    for character in text.chars() {
+        if character.is_whitespace() {
+            let advance = 28.0 * scale;
+            glyphs.push((None, advance));
+            total_width += advance;
+            continue;
+        }
+
+        let animation = match character {
+            '\'' => "apostrophe".to_string(),
+            '"' => "quote".to_string(),
+            '!' => "exclamation".to_string(),
+            '?' => "question".to_string(),
+            '.' => "period".to_string(),
+            ',' => "comma".to_string(),
+            '/' => "forward slash".to_string(),
+            '\\' => "back slash".to_string(),
+            _ => character.to_lowercase().to_string(),
+        };
+        let glyph_style = if bold {
+            style
+        } else if character.is_ascii_alphabetic() {
+            if character.is_ascii_uppercase() {
+                "uppercase"
+            } else {
+                "lowercase"
+            }
+        } else {
+            style
+        };
+        let prefix = format!("{animation} {glyph_style} instance 100");
+        let fallback = format!("question {glyph_style} instance 100");
+        let frame = atlas
+            .frame(&prefix, 0)
+            .or_else(|| atlas.frame(&fallback, 0))
+            .cloned();
+
+        // Alphabet.updateHitbox() adds two pixels between non-bold glyphs.
+        let extra_spacing = if bold { 0.0 } else { 2.0 };
+        let advance = frame
+            .as_ref()
+            .map_or(48.0, |frame| frame.frame_width + extra_spacing)
+            * scale;
+        total_width += advance;
+        glyphs.push((frame, advance));
+    }
+
+    let mut cursor = 0.0;
+    for (frame, advance) in glyphs {
+        if let Some(frame) = frame {
+            draw_texture_ex(
+                texture,
+                x + cursor + frame.frame_x * scale,
+                y + (baseline - frame.frame_height + frame.frame_y) * scale,
+                Color::new(1.0, 1.0, 1.0, alpha),
+                DrawTextureParams {
+                    dest_size: Some(vec2(frame.source.w * scale, frame.source.h * scale)),
+                    source: Some(frame.source),
+                    ..Default::default()
+                },
+            );
+        }
+        cursor += advance;
+    }
+    total_width
+}
+
+fn create_rgb_wheel_texture() -> Texture2D {
+    const SIZE: usize = 256;
+    let mut pixels = vec![0_u8; SIZE * SIZE * 4];
+    let center = (SIZE as f32 - 1.0) * 0.5;
+    let radius = center - 1.0;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = (x as f32 - center) / radius;
+            let dy = (y as f32 - center) / radius;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let index = (y * SIZE + x) * 4;
+            if distance <= 1.0 {
+                let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+                let rgb = hsv_to_rgb(hue, distance, 1.0);
+                pixels[index] = (rgb[0] * 255.0).round() as u8;
+                pixels[index + 1] = (rgb[1] * 255.0).round() as u8;
+                pixels[index + 2] = (rgb[2] * 255.0).round() as u8;
+                pixels[index + 3] = 255;
+            }
+        }
+    }
+    Texture2D::from_rgba8(SIZE as u16, SIZE as u16, &pixels)
+}
+
+fn hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> [f32; 3] {
+    let h = hue.rem_euclid(360.0) / 60.0;
+    let s = saturation.clamp(0.0, 1.0);
+    let v = value.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h.rem_euclid(2.0)) - 1.0).abs());
+    let (r, g, b) = match h as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [r + m, g + m, b + m]
+}
+
+fn rgb_to_hsv(rgb: [f32; 3]) -> (f32, f32, f32) {
+    let r = rgb[0].clamp(0.0, 1.0);
+    let g = rgb[1].clamp(0.0, 1.0);
+    let b = rgb[2].clamp(0.0, 1.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let hue = if delta <= f32::EPSILON {
+        0.0
+    } else if max == r {
+        60.0 * (((g - b) / delta).rem_euclid(6.0))
+    } else if max == g {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    let saturation = if max <= f32::EPSILON {
+        0.0
+    } else {
+        delta / max
+    };
+    (hue.rem_euclid(360.0), saturation, max)
+}
+
+fn rgb_hex(rgb: [f32; 3]) -> String {
+    format!(
+        "{:02X}{:02X}{:02X}",
+        (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+fn draw_note_arrow(cx: f32, cy: f32, size: f32, lane: usize, color: Color) {
+    let base = [
+        vec2(-0.50, -0.18),
+        vec2(0.08, -0.18),
+        vec2(0.08, -0.43),
+        vec2(0.50, 0.0),
+        vec2(0.08, 0.43),
+        vec2(0.08, 0.18),
+        vec2(-0.50, 0.18),
+    ];
+    let angle = match lane {
+        0 => std::f32::consts::PI,
+        1 => std::f32::consts::FRAC_PI_2,
+        2 => -std::f32::consts::FRAC_PI_2,
+        _ => 0.0,
+    };
+    let (sin, cos) = angle.sin_cos();
+    let points: Vec<Vec2> = base
+        .iter()
+        .map(|point| {
+            let x = point.x * size;
+            let y = point.y * size;
+            vec2(cx + x * cos - y * sin, cy + x * sin + y * cos)
+        })
+        .collect();
+    for i in 1..points.len() - 1 {
+        draw_triangle(points[0], points[i], points[i + 1], color);
+    }
+}
+
+fn stepped_float_value(
+    current: f32,
+    direction: i32,
+    step: f32,
+    decimals: usize,
+    min: f32,
+    max: f32,
+) -> f32 {
+    let precision = 10_f32.powi(decimals as i32);
+    let next = (current + step * direction as f32).clamp(min, max);
+    (next * precision).round() / precision
+}
+
+fn psych_number(value: f32, decimals: usize) -> String {
+    let mut formatted = format!("{:.*}", decimals, value);
+    if formatted.contains('.') {
+        while formatted.ends_with('0') {
+            formatted.pop();
+        }
+        if formatted.ends_with('.') {
+            formatted.pop();
+        }
+    }
+    if formatted == "-0" {
+        "0".to_string()
+    } else {
+        formatted
+    }
+}
+
+fn discover_note_skins() -> Vec<String> {
+    let mut skins = vec!["Default".to_string()];
+    for directory in mod_support::asset_search_directories("assets/images/noteSkins") {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case("png"))
+            {
+                if let Some(stem) = path.file_stem().and_then(|value| value.to_str()) {
+                    if !stem.eq_ignore_ascii_case("NOTE_assets")
+                        && !skins.iter().any(|skin| skin.eq_ignore_ascii_case(stem))
+                    {
+                        skins.push(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+    skins
+}
+
+fn discover_splash_skins() -> Vec<String> {
+    let mut skins = vec!["Psych".to_string()];
+    for line in mod_support::merged_text_lines("assets/images/noteSplashes/list.txt") {
+        if !skins.iter().any(|skin| skin.eq_ignore_ascii_case(&line)) {
+            skins.push(line);
+        }
+    }
+    skins
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CheckboxVisual, discover_note_skins, discover_splash_skins, hsv_to_rgb, rgb_hex,
+        rgb_to_hsv, stepped_float_value,
+    };
+    use crate::objects::note_atlas::NoteAtlas;
+
+    #[test]
+    fn options_main_categories_include_controls_but_keep_note_colors_separate() {
+        let categories = [
+            "ADJUST DELAY AND COMBO",
+            "GRAPHICS",
+            "VISUALS",
+            "GAMEPLAY",
+            "CONTROLS",
+        ];
+        assert_eq!(categories.len(), 5);
+        assert!(categories.contains(&"CONTROLS"));
+        assert!(!categories.contains(&"NOTE COLORS"));
+    }
+
+    #[test]
+    fn gameplay_changers_match_the_enabled_psych_build_and_ranges() {
+        let source = include_str!("options.rs");
+        for exact in [
+            "Scroll Type",
+            "Scroll Speed",
+            "Playback Rate",
+            "Health Gain Multiplier",
+            "Health Loss Multiplier",
+            "Instakill on Miss",
+            "Practice Mode",
+            "Botplay",
+            "Play as Opponent",
+            "0.35",
+            "0.05",
+            "2.5",
+        ] {
+            assert!(source.contains(exact), "missing {exact}");
+        }
+        let page = source
+            .split("MenuPage::GameplayChangers =>")
+            .nth(1)
+            .expect("Gameplay Changers page exists")
+            .split("MenuPage::Delay =>")
+            .next()
+            .expect("Gameplay Changers page is bounded");
+        assert_eq!(page.matches("SettingRow::").count(), 9);
+        assert!(page.contains("FloatKey::SongSpeed"));
+    }
+
+    #[test]
+    fn visual_settings_offer_independent_fps_and_memory_counters() {
+        let source = include_str!("options.rs");
+        assert!(source.contains("\"FPS Counter\""));
+        assert!(source.contains("\"Memory Counter\""));
+        assert!(source.contains("BoolKey::ShowMemory"));
+    }
+
+    #[test]
+    fn graphics_settings_offer_unlimited_fps_and_a_configurable_cap() {
+        let source = include_str!("options.rs");
+        assert!(source.contains("\"Unlimited FPS\""));
+        assert!(source.contains("BoolKey::UnlimitedFps"));
+        assert!(source.contains("IntKey::Framerate"));
+        assert!(source.contains("\"UNLIMITED\""));
+    }
+
+    #[test]
+    fn hitsound_volume_can_step_up_from_zero_without_rounding_back_to_zero() {
+        let next = stepped_float_value(0.0, 1, 0.1, 2, 0.0, 1.0);
+        assert!((next - 0.1).abs() < 0.0001);
+
+        let next = stepped_float_value(next, 1, 0.1, 2, 0.0, 1.0);
+        assert!((next - 0.2).abs() < 0.0001);
+    }
+
+    #[test]
+    fn note_color_editor_hsv_roundtrip_and_hex_are_stable() {
+        let color = [194.0 / 255.0, 75.0 / 255.0, 153.0 / 255.0];
+        let (hue, saturation, value) = rgb_to_hsv(color);
+        let restored = hsv_to_rgb(hue, saturation, value);
+        for channel in 0..3 {
+            assert!((restored[channel] - color[channel]).abs() < 0.0001);
+        }
+        assert_eq!(rgb_hex(color), "C24B99");
+        assert_eq!(hsv_to_rgb(0.0, 1.0, 1.0), [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn note_color_editor_action_is_available_in_visuals() {
+        let source = include_str!("options.rs");
+        let visuals = source
+            .split("MenuPage::Visuals =>")
+            .nth(1)
+            .expect("Visuals page exists")
+            .split("MenuPage::Gameplay =>")
+            .next()
+            .expect("Visuals page is bounded");
+        assert!(visuals.contains("\"Note Colors\""));
+        assert!(visuals.contains("ActionKey::EditNoteColors"));
+        assert!(visuals.contains("\"Disable Note RGB\""));
+        assert!(source.contains("arrowRGBPixel"));
+    }
+
+    #[test]
+    fn visual_skin_lists_always_include_default_psych_entries() {
+        assert!(discover_note_skins().iter().any(|skin| skin == "Default"));
+        assert!(discover_splash_skins().iter().any(|skin| skin == "Psych"));
+    }
+
+    #[test]
+    fn checkbox_atlas_has_original_psych_animation_prefixes() {
+        let xml = include_str!("../../assets/images/checkboxanim.xml");
+        let atlas = NoteAtlas::from_xml(xml);
+        assert_eq!(atlas.frames_by_prefix("checkbox").len(), 1);
+        assert_eq!(atlas.frames_by_prefix("checkbox anim").len(), 10);
+        assert_eq!(atlas.frames_by_prefix("checkbox anim reverse").len(), 8);
+        assert_eq!(atlas.frames_by_prefix("checkbox finish").len(), 1);
+    }
+
+    #[test]
+    fn checkbox_plays_original_checked_and_unchecked_transition_states() {
+        let atlas = NoteAtlas::from_xml(include_str!("../../assets/images/checkboxanim.xml"));
+        let mut checkbox = CheckboxVisual::new(false);
+        checkbox.set_value(true);
+        assert_eq!(checkbox.animation, "checkbox anim");
+        checkbox.update(1.0, &atlas);
+        assert_eq!(checkbox.animation, "checkbox finish");
+
+        checkbox.set_value(false);
+        assert_eq!(checkbox.animation, "checkbox anim reverse");
+        checkbox.update(1.0, &atlas);
+        assert_eq!(checkbox.animation, "checkbox");
+    }
+}

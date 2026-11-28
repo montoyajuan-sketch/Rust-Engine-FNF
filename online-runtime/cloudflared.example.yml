@@ -1,0 +1,8 @@
+# Copy this file to cloudflared.yml and replace every placeholder.
+tunnel: REPLACE_WITH_YOUR_TUNNEL_UUID
+credentials-file: "C:/Users/USERNAME/.cloudflared/REPLACE_WITH_YOUR_TUNNEL_UUID.json"
+protocol: quic
+ingress:
+  - hostname: game.example.com
+    service: http://127.0.0.1:2567
+  - service: http_status:404

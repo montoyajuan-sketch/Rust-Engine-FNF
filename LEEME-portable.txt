@@ -1,0 +1,28 @@
+RUST ENGINE FNF 0.7.0h - PAQUETE PORTABLE PARA WINDOWS
+
+COMO EJECUTAR
+1. Extrae toda esta carpeta en una ubicacion normal, por ejemplo Escritorio o Juegos.
+2. No separes el EXE de las carpetas assets, mods, save y online-runtime.
+3. Abre Jugar.bat.
+
+CONTENIDO
+- Rust Engine FNF.exe: juego compilado para Windows x64.
+- assets: imagenes, personajes, canciones, musica, sonidos, datos y fuentes.
+- mods: packs de canciones, personajes y stages instalados localmente.
+- save: preferencias locales del juego.
+- online-runtime: puente Colyseus y archivos de configuracion de Online.
+
+REQUISITOS
+No necesitas instalar Rust ni Cargo.
+Windows y los controladores graficos del equipo son requisitos del sistema.
+
+El modo Online requiere Node.js LTS, npm y Cloudflare Tunnel (cloudflared).
+Para instalar las dependencias, abre una terminal en online-runtime y ejecuta:
+npm ci --omit=dev
+
+Configura tu propio tunel copiando cloudflared.example.yml a cloudflared.yml
+y reemplazando los valores de ejemplo. No compartas las credenciales del tunel.
+El invitado debe usar una invitacion con wss:// y confirmar cada mod, stage o
+skin que el host quiera instalar antes de descargarlo.
+
+El juego guarda sus opciones en save/client_prefs.json.

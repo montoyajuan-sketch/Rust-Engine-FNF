@@ -1,0 +1,21 @@
+{
+  "name": "rust-engine-fnf-online-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Player-hosted Colyseus runtime and Cloudflare Tunnel bridge for Rust Engine FNF",
+  "main": "bridge.js",
+  "scripts": {
+    "start": "node bridge.js",
+    "check": "node --check bridge.js && node --check mod-transfer.js && node --check gamebanana.js && node --check mod-transfer-selftest.js && node --check mod-selection-barrier-selftest.js && node --check selftest.js && node --check port-conflict-selftest.js && node --check ready-barrier-selftest.js && node --check tunnel-selftest.js",
+    "test:port-conflict": "node port-conflict-selftest.js",
+    "test:ready-barrier": "node ready-barrier-selftest.js",
+    "test:mod-transfer": "node mod-transfer-selftest.js",
+    "test:mod-selection-barrier": "node mod-selection-barrier-selftest.js"
+  },
+  "dependencies": {
+    "@colyseus/core": "0.17.36",
+    "@colyseus/schema": "4.0.12",
+    "@colyseus/sdk": "0.17.43",
+    "@colyseus/ws-transport": "0.17.9"
+  }
+}

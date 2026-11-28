@@ -1,0 +1,435 @@
+#![allow(non_snake_case, dead_code)]
+
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, fs, path::Path};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientPrefsData {
+    // Psych Engine 1.0.4 SaveVariables, used by the Options menus.
+    /// Two editable keyboard keys per Psych control name.
+    pub keyboardBinds: HashMap<String, [String; 2]>,
+    /// Two editable XInput controller buttons per Psych control name.
+    pub gamepadBinds: HashMap<String, [String; 2]>,
+    pub masterVolume: f32,
+    /// Psych Online-compatible equipped skin: [base name, left suffix, right suffix, mod folder].
+    /// The selected player variant is applied when a chart does not already use this character.
+    pub currentSkin: Option<[String; 4]>,
+    /// True when the equipped character has no player variant and uses
+    /// Dad-side camera offsets adapted to the Boyfriend convention.
+    pub currentSkinAsPlayer: bool,
+    /// Character Select favourites, stored as "character:mod" identifiers.
+    pub favSkins: Vec<String>,
+    /// Nickname used by player-hosted online rooms.
+    pub onlineNickname: String,
+    /// cloudflared executable path. Defaults to the local MCP-installed binary on this PC.
+    pub cloudflaredPath: String,
+    /// `random` starts a Cloudflare Quick Tunnel; `custom` uses this PC's named tunnel.
+    pub onlineTunnelMode: String,
+    pub onlineCustomUrl: String,
+    pub onlineTunnelName: String,
+    pub onlineCloudflaredConfig: String,
+    pub onlinePort: u16,
+    pub middleScroll: bool,
+    pub opponentStrums: bool,
+    pub showFPS: bool,
+    pub showMemory: bool,
+    pub unlimitedFPS: bool,
+    // Psych Engine Mobile 0.71h Android controls.
+    #[cfg(feature = "mobile-controls")]
+    pub mobileControlsMode: u8,
+    #[cfg(feature = "mobile-controls")]
+    pub mobileControlsPreview: bool,
+    #[cfg(feature = "mobile-controls")]
+    pub spaceExtend: bool,
+    #[cfg(feature = "mobile-controls")]
+    pub shiftExtend: bool,
+    #[cfg(feature = "mobile-controls")]
+    pub hitboxLocation: String,
+    #[cfg(feature = "mobile-controls")]
+    pub hitboxalpha: f32,
+    #[cfg(feature = "mobile-controls")]
+    pub VirtualPadAlpha: f32,
+    /// Custom positions in Psych's 1280x720 canvas: left, down, up, right, shift, space.
+    #[cfg(feature = "mobile-controls")]
+    pub mobileCustomButtons: [[f32; 2]; 6],
+    pub flashing: bool,
+    pub autoPause: bool,
+    pub lowQuality: bool,
+    pub cacheOnGPU: bool,
+    pub framerate: i32,
+    pub noteSkin: String,
+    pub splashSkin: String,
+    pub splashAlpha: f32,
+    /// Disables RGBPalette recoloring for notes and note splashes.
+    pub disableNoteRGB: bool,
+    pub ghostTapping: bool,
+    pub noReset: bool,
+    pub hitsoundVolume: f32,
+    pub pauseMusic: String,
+    pub checkForUpdates: bool,
+    pub safeFrames: f32,
+    pub discordRPC: bool,
+    pub loadingScreen: bool,
+    pub language: String,
+    pub scrolltype: String,
+    pub scrollspeed: f32,
+    pub healthgain: f32,
+    pub healthloss: f32,
+    pub instakill: bool,
+    pub practice: bool,
+    pub botplay: bool,
+    pub opponentplay: bool,
+    pub downScroll: bool,
+    pub hideHud: bool,
+    pub healthBarAlpha: f32,
+    pub timeBarType: String,
+    pub noteOffset: f32,
+    pub ratingOffset: f32,
+    pub scoreZoom: bool,
+    pub showFP: bool,
+    pub antialiasing: bool,
+    pub comboStacking: bool,
+    pub comboOffset: [i32; 4],
+    pub sickWindow: f32,
+    pub goodWindow: f32,
+    pub badWindow: f32,
+    pub showRating: bool,
+    pub showCombo: bool,
+    pub showComboNum: bool,
+    pub songspeed: f32,
+    /// Toggles Psych's Guitar Hero Sustains mode; disabled in the default profile.
+    pub guitarHeroSustains: bool,
+    pub shaders: bool,
+    pub camZooms: bool,
+    pub arrowRGB: [[[f32; 3]; 3]; 4],
+    pub arrowRGBPixel: [[[f32; 3]; 3]; 4],
+}
+
+impl Default for ClientPrefsData {
+    fn default() -> Self {
+        Self {
+            keyboardBinds: crate::states::controls::default_keyboard_binds(),
+            gamepadBinds: crate::states::controls::default_gamepad_binds(),
+            masterVolume: 1.0,
+            currentSkin: None,
+            currentSkinAsPlayer: false,
+            favSkins: Vec::new(),
+            onlineNickname: "Player".to_string(),
+            // A clean install uses Cloudflare Quick Tunnels, which do not
+            // require the user to own or share named-tunnel credentials.
+            // The packaged cloudflared.exe is discovered beside the game.
+            cloudflaredPath: String::new(),
+            onlineTunnelMode: "random".to_string(),
+            onlineCustomUrl: String::new(),
+            onlineTunnelName: String::new(),
+            onlineCloudflaredConfig: String::new(),
+            onlinePort: 2567,
+            middleScroll: false,
+            opponentStrums: true,
+            showFPS: true,
+            showMemory: true,
+            unlimitedFPS: false,
+            #[cfg(feature = "mobile-controls")]
+            mobileControlsMode: 0,
+            #[cfg(feature = "mobile-controls")]
+            mobileControlsPreview: true,
+            #[cfg(feature = "mobile-controls")]
+            spaceExtend: true,
+            #[cfg(feature = "mobile-controls")]
+            shiftExtend: true,
+            #[cfg(feature = "mobile-controls")]
+            hitboxLocation: "Bottom".to_string(),
+            #[cfg(feature = "mobile-controls")]
+            hitboxalpha: 0.2,
+            #[cfg(feature = "mobile-controls")]
+            VirtualPadAlpha: 0.75,
+            #[cfg(feature = "mobile-controls")]
+            mobileCustomButtons: [
+                [0.0, 477.0],
+                [105.0, 585.0],
+                [105.0, 372.0],
+                [207.0, 477.0],
+                [508.0, 296.5],
+                [640.0, 296.5],
+            ],
+            flashing: true,
+            autoPause: true,
+            lowQuality: false,
+            cacheOnGPU: false,
+            framerate: 60,
+            noteSkin: "Default".to_string(),
+            splashSkin: "Psych".to_string(),
+            splashAlpha: 0.6,
+            disableNoteRGB: false,
+            ghostTapping: true,
+            noReset: false,
+            hitsoundVolume: 0.0,
+            pauseMusic: "Tea Time".to_string(),
+            checkForUpdates: true,
+            safeFrames: 10.0,
+            discordRPC: true,
+            loadingScreen: true,
+            language: "en-US".to_string(),
+            scrolltype: "multiplicative".to_string(),
+            scrollspeed: 1.0,
+            healthgain: 1.0,
+            healthloss: 1.0,
+            instakill: false,
+            practice: false,
+            botplay: false,
+            opponentplay: false,
+            downScroll: false,
+            hideHud: false,
+            healthBarAlpha: 1.0,
+            timeBarType: "Time Left".to_string(),
+            noteOffset: 0.0,
+            ratingOffset: 0.0,
+            scoreZoom: true,
+            showFP: false,
+            antialiasing: true,
+            comboStacking: true,
+            comboOffset: [0, 0, 0, 0],
+            sickWindow: 45.0,
+            goodWindow: 90.0,
+            badWindow: 135.0,
+            showRating: true,
+            showCombo: false,
+            showComboNum: true,
+            songspeed: 1.0,
+            // Psych default: sustain ticks are judged individually (GH mode off).
+            guitarHeroSustains: false,
+            shaders: true,
+            camZooms: true,
+            arrowRGB: [
+                [
+                    [194.0 / 255.0, 75.0 / 255.0, 153.0 / 255.0],
+                    [1.0, 1.0, 1.0],
+                    [60.0 / 255.0, 31.0 / 255.0, 86.0 / 255.0],
+                ],
+                [
+                    [0.0, 1.0, 1.0],
+                    [1.0, 1.0, 1.0],
+                    [21.0 / 255.0, 66.0 / 255.0, 183.0 / 255.0],
+                ],
+                [
+                    [18.0 / 255.0, 250.0 / 255.0, 5.0 / 255.0],
+                    [1.0, 1.0, 1.0],
+                    [10.0 / 255.0, 68.0 / 255.0, 71.0 / 255.0],
+                ],
+                [
+                    [249.0 / 255.0, 57.0 / 255.0, 63.0 / 255.0],
+                    [1.0, 1.0, 1.0],
+                    [101.0 / 255.0, 16.0 / 255.0, 56.0 / 255.0],
+                ],
+            ],
+            arrowRGBPixel: [
+                [
+                    [226.0 / 255.0, 118.0 / 255.0, 1.0],
+                    [1.0, 249.0 / 255.0, 1.0],
+                    [96.0 / 255.0, 0.0, 141.0 / 255.0],
+                ],
+                [
+                    [61.0 / 255.0, 202.0 / 255.0, 1.0],
+                    [244.0 / 255.0, 1.0, 1.0],
+                    [0.0, 48.0 / 255.0, 96.0 / 255.0],
+                ],
+                [
+                    [113.0 / 255.0, 227.0 / 255.0, 0.0],
+                    [246.0 / 255.0, 1.0, 230.0 / 255.0],
+                    [0.0, 49.0 / 255.0, 0.0],
+                ],
+                [
+                    [1.0, 136.0 / 255.0, 78.0 / 255.0],
+                    [1.0, 250.0 / 255.0, 245.0 / 255.0],
+                    [108.0 / 255.0, 0.0, 0.0],
+                ],
+            ],
+        }
+    }
+}
+
+impl ClientPrefsData {
+    const SAVE_PATH: &'static str = "save/client_prefs.json";
+
+    pub fn load() -> Self {
+        fs::read_to_string(Self::SAVE_PATH)
+            .ok()
+            .and_then(|content| serde_json::from_str::<Self>(&content).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Path::new(Self::SAVE_PATH);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("No se pudo crear la carpeta de preferencias: {error}"))?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|error| format!("No se pudieron serializar las preferencias: {error}"))?;
+        fs::write(path, json)
+            .map_err(|error| format!("No se pudieron guardar las preferencias: {error}"))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClientPrefs {
+    pub data: ClientPrefsData,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClientPrefsData;
+
+    #[test]
+    fn guitar_hero_sustains_are_disabled_by_default() {
+        assert!(!ClientPrefsData::default().guitarHeroSustains);
+    }
+
+    #[test]
+    fn legacy_preferences_get_default_control_binds_and_audio_volume() {
+        let restored: ClientPrefsData =
+            serde_json::from_str(r#"{"downScroll":true}"#).expect("legacy preferences should load");
+        assert!(restored.downScroll);
+        assert_eq!(restored.keyboardBinds["note_left"], ["A", "LEFT"]);
+        assert_eq!(restored.gamepadBinds["accept"], ["A", "START"]);
+        assert_eq!(restored.masterVolume, 1.0);
+    }
+
+    #[test]
+    fn psych_options_defaults_are_preserved() {
+        let prefs = ClientPrefsData::default();
+        assert!(!prefs.downScroll);
+        assert!(!prefs.middleScroll);
+        assert!(prefs.opponentStrums);
+        assert!(prefs.ghostTapping);
+        assert!(prefs.autoPause);
+        assert!(prefs.showFPS);
+        assert!(prefs.showMemory);
+        assert!(!prefs.unlimitedFPS);
+        assert!(!prefs.noReset);
+        assert_eq!(prefs.noteSkin, "Default");
+        assert_eq!(prefs.splashSkin, "Psych");
+        assert_eq!(prefs.splashAlpha, 0.6);
+        assert_eq!(prefs.framerate, 60);
+        assert_eq!(prefs.pauseMusic, "Tea Time");
+    }
+
+    #[test]
+    fn client_preferences_serialize_and_restore_all_option_sections() {
+        let mut prefs = ClientPrefsData::default();
+        prefs.downScroll = true;
+        prefs.middleScroll = true;
+        prefs.framerate = 144;
+        prefs.unlimitedFPS = true;
+        prefs.splashSkin = "Diamond".to_string();
+        prefs.ratingOffset = -12.0;
+        prefs.scrolltype = "constant".to_string();
+        prefs.scrollspeed = 2.5;
+        prefs.comboOffset = [4, -2, 8, -6];
+        prefs.keyboardBinds.get_mut("note_left").unwrap()[0] = "J".into();
+        prefs.gamepadBinds.get_mut("accept").unwrap()[0] = "X".into();
+        prefs.masterVolume = 0.35;
+
+        let json = serde_json::to_string(&prefs).expect("preferences should serialize");
+        let restored: ClientPrefsData =
+            serde_json::from_str(&json).expect("preferences should deserialize");
+
+        assert!(restored.downScroll);
+        assert!(restored.middleScroll);
+        assert_eq!(restored.framerate, 144);
+        assert!(restored.unlimitedFPS);
+        assert_eq!(restored.splashSkin, "Diamond");
+        assert_eq!(restored.ratingOffset, -12.0);
+        assert_eq!(restored.scrolltype, "constant");
+        assert_eq!(restored.scrollspeed, 2.5);
+        assert_eq!(restored.comboOffset, [4, -2, 8, -6]);
+        assert_eq!(restored.keyboardBinds["note_left"][0], "J");
+        assert_eq!(restored.gamepadBinds["accept"][0], "X");
+        assert_eq!(restored.masterVolume, 0.35);
+    }
+
+    #[test]
+    fn equipped_skin_preferences_round_trip_and_legacy_defaults_are_empty() {
+        let mut prefs = ClientPrefsData::default();
+        assert!(prefs.currentSkin.is_none());
+        prefs.currentSkin = Some([
+            "pico".to_string(),
+            "-opponent".to_string(),
+            "-player".to_string(),
+            "FallenOS".to_string(),
+        ]);
+        let json = serde_json::to_string(&prefs).expect("skin preference should serialize");
+        let restored: ClientPrefsData =
+            serde_json::from_str(&json).expect("skin preference should deserialize");
+        assert_eq!(restored.currentSkin, prefs.currentSkin);
+        prefs.currentSkinAsPlayer = true;
+        let with_side_conversion = serde_json::to_string(&prefs).unwrap();
+        let converted: ClientPrefsData = serde_json::from_str(&with_side_conversion).unwrap();
+        assert!(converted.currentSkinAsPlayer);
+
+        let legacy: ClientPrefsData =
+            serde_json::from_str(r#"{"downScroll":true}"#).expect("legacy settings should load");
+        assert!(legacy.currentSkin.is_none());
+        assert!(legacy.favSkins.is_empty());
+        prefs.favSkins = vec!["bf:".to_string(), "pico:FallenOS".to_string()];
+        let favourite_json = serde_json::to_string(&prefs).unwrap();
+        let favourite_round_trip: ClientPrefsData = serde_json::from_str(&favourite_json).unwrap();
+        assert_eq!(favourite_round_trip.favSkins, prefs.favSkins);
+    }
+
+    #[test]
+    fn default_rgb_palettes_match_psych_engine() {
+        let prefs = ClientPrefsData::default();
+
+        assert_eq!(
+            prefs.arrowRGB[0],
+            [
+                [194.0 / 255.0, 75.0 / 255.0, 153.0 / 255.0],
+                [1.0, 1.0, 1.0],
+                [60.0 / 255.0, 31.0 / 255.0, 86.0 / 255.0],
+            ]
+        );
+        assert_eq!(
+            prefs.arrowRGB[1],
+            [
+                [0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [21.0 / 255.0, 66.0 / 255.0, 183.0 / 255.0],
+            ]
+        );
+        assert_eq!(
+            prefs.arrowRGB[2],
+            [
+                [18.0 / 255.0, 250.0 / 255.0, 5.0 / 255.0],
+                [1.0, 1.0, 1.0],
+                [10.0 / 255.0, 68.0 / 255.0, 71.0 / 255.0],
+            ]
+        );
+        assert_eq!(
+            prefs.arrowRGB[3],
+            [
+                [249.0 / 255.0, 57.0 / 255.0, 63.0 / 255.0],
+                [1.0, 1.0, 1.0],
+                [101.0 / 255.0, 16.0 / 255.0, 56.0 / 255.0],
+            ]
+        );
+
+        assert_eq!(
+            prefs.arrowRGBPixel[0][0],
+            [226.0 / 255.0, 118.0 / 255.0, 1.0]
+        );
+        assert_eq!(
+            prefs.arrowRGBPixel[1][0],
+            [61.0 / 255.0, 202.0 / 255.0, 1.0]
+        );
+        assert_eq!(
+            prefs.arrowRGBPixel[2][0],
+            [113.0 / 255.0, 227.0 / 255.0, 0.0]
+        );
+        assert_eq!(
+            prefs.arrowRGBPixel[3][0],
+            [1.0, 136.0 / 255.0, 78.0 / 255.0]
+        );
+    }
+}

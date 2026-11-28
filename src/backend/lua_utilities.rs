@@ -1,0 +1,329 @@
+//! Small, safe Psych Lua utility helpers (color constants and debug output).
+use crate::backend::script_runtime::ScriptManager;
+use mlua::{Lua, Table, Value, Variadic};
+use std::path::{Component, PathBuf};
+
+pub fn register_api(manager: &mut ScriptManager) {
+    manager.register_api(|lua: &Lua| {
+        let colors = lua.create_table()?;
+        for (name, value) in [
+            ("TRANSPARENT", 0x00000000_i64),
+            ("WHITE", 0xFFFFFFFF),
+            ("GRAY", 0xFF808080),
+            ("GREY", 0xFF808080),
+            ("BLACK", 0xFF000000),
+            ("GREEN", 0xFF008000),
+            ("LIME", 0xFF00FF00),
+            ("YELLOW", 0xFFFFFF00),
+            ("ORANGE", 0xFFFFA500),
+            ("RED", 0xFFFF0000),
+            ("PURPLE", 0xFF800080),
+            ("BLUE", 0xFF0000FF),
+            ("CYAN", 0xFF00FFFF),
+            ("MAGENTA", 0xFFFF00FF),
+            ("PINK", 0xFFFFC0CB),
+            ("BROWN", 0xFFA52A2A),
+            ("NAVY", 0xFF000080),
+            ("TEAL", 0xFF008080),
+            ("SILVER", 0xFFC0C0C0),
+            ("MAROON", 0xFF800000),
+            ("OLIVE", 0xFF808000),
+            ("LIMEGREEN", 0xFF32CD32),
+        ] {
+            colors.set(name, value)?;
+        }
+        // Psych exposes FlxColor both as a callable parser and as a namespace
+        // of constants (FlxColor.RED). A callable table preserves both uses.
+        let color_meta = lua.create_table()?;
+        color_meta.set(
+            "__call",
+            lua.create_function(|_lua, (_table, value): (Table, String)| {
+                let parsed = color_from_name(&value).or_else(|| parse_hex_color(&value));
+                Ok(parsed.unwrap_or(0xFFFFFFFF_u32) as i64)
+            })?,
+        )?;
+        colors.set_metatable(Some(color_meta))?;
+        lua.globals().set("FlxColor", colors)?;
+
+        lua.globals().set(
+            "getColorFromName",
+            lua.create_function(|_lua, name: String| {
+                Ok(color_from_name(&name).unwrap_or(0xFFFFFFFF_u32) as i64)
+            })?,
+        )?;
+
+        lua.globals().set(
+            "getColorFromHex",
+            lua.create_function(|_lua, hex: String| {
+                Ok(parse_hex_color(&hex).unwrap_or(0xFFFFFFFF_u32) as i64)
+            })?,
+        )?;
+
+        lua.globals().set(
+            "getColorFromString",
+            lua.create_function(|_lua, value: String| {
+                let parsed = color_from_name(&value).or_else(|| parse_hex_color(&value));
+                Ok(parsed.unwrap_or(0xFFFFFFFF_u32) as i64)
+            })?,
+        )?;
+
+        // Psych/Flixel scripts often call random(min, max) directly rather
+        // than math.random(). Keep the Lua math library too, and expose the
+        // common Psych integer/float helpers for existing stage scripts.
+        lua.globals().set(
+            "random",
+            lua.create_function(|_lua, args: Variadic<Value>| {
+                let first = args.first().and_then(value_number);
+                let second = args.get(1).and_then(value_number);
+                let (mut min, mut max) = match (first, second) {
+                    (Some(min), Some(max)) => (min, max),
+                    (Some(max), None) => (0.0, max),
+                    _ => (0.0, 1.0),
+                };
+                if min > max {
+                    std::mem::swap(&mut min, &mut max);
+                }
+                if (max - min).abs() <= f64::EPSILON {
+                    return Ok(min);
+                }
+                Ok(macroquad::rand::gen_range(min as f32, max as f32) as f64)
+            })?,
+        )?;
+
+        lua.globals().set(
+            "getRandomFloat",
+            lua.create_function(|_lua, args: Variadic<Value>| {
+                let first = args.first().and_then(value_number).unwrap_or(0.0);
+                let second = args.get(1).and_then(value_number).unwrap_or(1.0);
+                let (min, max) = if first <= second {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                if (max - min).abs() <= f64::EPSILON {
+                    return Ok(min);
+                }
+                Ok(macroquad::rand::gen_range(min as f32, max as f32) as f64)
+            })?,
+        )?;
+
+        lua.globals().set(
+            "getRandomInt",
+            lua.create_function(|_lua, args: Variadic<Value>| {
+                let first = args.first().and_then(value_number).unwrap_or(0.0) as i64;
+                let second = args.get(1).and_then(value_number).unwrap_or(first as f64) as i64;
+                let (min, max) = if first <= second {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                let min = min.clamp(i32::MIN as i64, i32::MAX as i64 - 1) as i32;
+                let max = max.clamp(min as i64, i32::MAX as i64 - 1) as i32;
+                if min == max {
+                    return Ok(min);
+                }
+                Ok(macroquad::rand::gen_range(min, max + 1))
+            })?,
+        )?;
+
+        lua.globals().set(
+            "debugPrint",
+            lua.create_function(|_lua, args: Variadic<Value>| {
+                if let Some(value) = args.first() {
+                    let message = match value {
+                        Value::String(text) => text.to_string_lossy(),
+                        Value::Integer(number) => number.to_string(),
+                        Value::Number(number) => number.to_string(),
+                        Value::Boolean(value) => value.to_string(),
+                        Value::Nil => "nil".to_string(),
+                        _ => "[unsupported Lua value]".to_string(),
+                    };
+                    let message: String = message.chars().take(4096).collect();
+                    eprintln!("[Lua] {message}");
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // Psych 1.0.4 ExtraFunctions.hx exposes saveFile() under mods/ and
+        // getTextFromFile() through the normal mod/assets lookup. Restrict both
+        // helpers to relative paths so a mod cannot escape the game's folders.
+        lua.globals().set(
+            "saveFile",
+            lua.create_function(|_lua, args: Variadic<Value>| {
+                let Some(path) = args.first().and_then(value_string) else {
+                    return Ok(false);
+                };
+                let Some(contents) = args.get(1).and_then(value_string) else {
+                    return Ok(false);
+                };
+                if contents.len() > 1_048_576 {
+                    return Ok(false);
+                }
+                let Some(relative) = safe_mod_relative_path(&path) else {
+                    return Ok(false);
+                };
+                let root = std::env::current_dir().unwrap_or_default().join("mods");
+                let destination = root.join(relative);
+                if let Some(parent) = destination.parent() {
+                    if std::fs::create_dir_all(parent).is_err() {
+                        return Ok(false);
+                    }
+                }
+                Ok(std::fs::write(destination, contents).is_ok())
+            })?,
+        )?;
+
+        lua.globals().set(
+            "getTextFromFile",
+            lua.create_function(|_lua, args: Variadic<Value>| {
+                let Some(path) = args.first().and_then(value_string) else {
+                    return Ok(None::<String>);
+                };
+                let ignore_mods = matches!(args.get(1), Some(Value::Boolean(true)));
+                let Some(relative) = safe_mod_relative_path(&path) else {
+                    return Ok(None::<String>);
+                };
+                let root = std::env::current_dir().unwrap_or_default();
+                let mut candidates = Vec::with_capacity(3);
+                if !ignore_mods {
+                    candidates.push(root.join("mods").join(&relative));
+                }
+                candidates.push(root.join("assets").join(&relative));
+                let contents = candidates
+                    .into_iter()
+                    .find(|candidate| candidate.is_file())
+                    .and_then(|candidate| std::fs::read_to_string(candidate).ok());
+                if let Some(contents) = contents {
+                    if contents.len() <= 1_048_576 {
+                        return Ok(Some(contents));
+                    }
+                }
+                Ok(None)
+            })?,
+        )?;
+
+        Ok(())
+    });
+}
+
+fn value_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(value) => Some(value.to_string_lossy()),
+        _ => None,
+    }
+}
+
+fn safe_mod_relative_path(path: &str) -> Option<PathBuf> {
+    let normalized = path.trim().replace('\\', "/");
+    if normalized.is_empty() || normalized.len() > 1024 {
+        return None;
+    }
+    let path = std::path::Path::new(&normalized);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+fn value_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Integer(value) => Some(*value as f64),
+        Value::Number(value) if value.is_finite() => Some(*value),
+        _ => None,
+    }
+}
+
+fn color_from_name(name: &str) -> Option<u32> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "transparent" => 0x00000000,
+        "white" => 0xFFFFFFFF,
+        "gray" | "grey" => 0xFF808080,
+        "black" => 0xFF000000,
+        "green" => 0xFF008000,
+        "lime" => 0xFF00FF00,
+        "yellow" => 0xFFFFFF00,
+        "orange" => 0xFFFFA500,
+        "red" => 0xFFFF0000,
+        "purple" => 0xFF800080,
+        "blue" => 0xFF0000FF,
+        "cyan" | "aqua" => 0xFF00FFFF,
+        "magenta" | "fuchsia" => 0xFFFF00FF,
+        "pink" => 0xFFFFC0CB,
+        "brown" => 0xFFA52A2A,
+        "navy" => 0xFF000080,
+        "teal" => 0xFF008080,
+        "silver" => 0xFFC0C0C0,
+        "maroon" => 0xFF800000,
+        "olive" => 0xFF808000,
+        "limegreen" => 0xFF32CD32,
+        _ => return None,
+    })
+}
+
+fn parse_hex_color(value: &str) -> Option<u32> {
+    let trimmed = value.trim();
+    let raw = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if raw.is_empty() || raw.len() > 8 || !raw.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    let parsed = u32::from_str_radix(raw, 16).ok()?;
+    Some(match raw.len() {
+        3 => {
+            let r = ((parsed >> 8) & 0xF) * 17;
+            let g = ((parsed >> 4) & 0xF) * 17;
+            let b = (parsed & 0xF) * 17;
+            0xFF000000 | (r << 16) | (g << 8) | b
+        }
+        6 => 0xFF000000 | parsed,
+        8 => parsed,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_helpers_accept_common_names_and_hex_forms() {
+        assert_eq!(color_from_name("ReD"), Some(0xFFFF0000));
+        assert_eq!(parse_hex_color("#12aBcD"), Some(0xFF12ABCD));
+        assert_eq!(parse_hex_color("0x80123456"), Some(0x80123456));
+        assert_eq!(parse_hex_color("bad-color"), None);
+    }
+
+    #[test]
+    fn color_helpers_are_registered_in_lua() {
+        let path = std::env::temp_dir().join(format!("lua-color-{}.lua", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"
+                assert(FlxColor.RED == 0xFFFF0000)
+                assert(FlxColor('red') == FlxColor.RED)
+                assert(FlxColor('#00FF00') == 0xFF00FF00)
+                assert(getColorFromName('BLUE') == 0xFF0000FF)
+                assert(getColorFromHex('FF00FF') == 0xFFFF00FF)
+                assert(getColorFromString('#00FF00') == 0xFF00FF00)
+                assert(random(0, 10) >= 0 and random(0, 10) < 10)
+                assert(getRandomInt(2, 2) == 2)
+                assert(getRandomFloat(3, 3) == 3)
+                debugPrint('hello from lua')
+            "#,
+        )
+        .unwrap();
+        let mut manager =
+            ScriptManager::new(crate::backend::script_runtime::ScriptRuntimeConfig::default());
+        register_api(&mut manager);
+        assert!(manager.load_script(&path).unwrap());
+        let _ = std::fs::remove_file(path);
+    }
+}

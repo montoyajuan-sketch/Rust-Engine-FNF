@@ -1,0 +1,1152 @@
+//! Safe, deferred access from Psych Lua scripts to PlayState properties.
+//!
+//! Lua callbacks run in isolated VMs. This bridge exposes per-frame snapshots
+//! for reads and queues writes so PlayState is only mutated after a callback
+//! has returned to Rust.
+
+use crate::backend::script_runtime::{ScriptManager, ScriptValue};
+use crate::canvas::{CANVAS_HEIGHT, CANVAS_WIDTH};
+use mlua::{Lua, Value, Variadic};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug)]
+pub struct LuaPropertyWrite {
+    /// Direct paths use e.g. "health"; group paths use "notes[0].alpha".
+    pub path: String,
+    pub value: ScriptValue,
+}
+
+pub type LuaPropertyGroup = Vec<HashMap<String, ScriptValue>>;
+
+#[derive(Default)]
+struct LuaPropertyBridgeState {
+    properties: HashMap<String, ScriptValue>,
+    /// Read-your-writes mirror for Lua-created sprites. These values exist
+    /// while a callback is running, before PlayState drains GPU sprite commands.
+    lua_sprite_properties: HashMap<String, ScriptValue>,
+    lua_sprite_dimensions: HashMap<String, (f32, f32)>,
+    groups: HashMap<String, LuaPropertyGroup>,
+    pending_writes: Vec<LuaPropertyWrite>,
+    requested_group_indices: HashMap<String, HashSet<usize>>,
+}
+
+#[derive(Clone, Default)]
+pub struct LuaPropertyBridge {
+    state: Arc<Mutex<LuaPropertyBridgeState>>,
+}
+
+impl LuaPropertyBridge {
+    /// Registers property and group APIs before each script's source runs.
+    pub fn register_api(&self, manager: &mut ScriptManager) {
+        let shared = Arc::clone(&self.state);
+        manager.register_api(move |lua: &Lua| {
+            let get_shared = Arc::clone(&shared);
+            let get_property = lua.create_function(move |lua, path: String| {
+                let state = get_shared.lock().map_err(|_| {
+                    mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
+                })?;
+                let value = state
+                    .properties
+                    .get(&path)
+                    .or_else(|| state.lua_sprite_properties.get(&path))
+                    .cloned()
+                    .unwrap_or(ScriptValue::Nil);
+                value.into_lua_value(lua)
+            })?;
+            lua.globals().set("getProperty", get_property)?;
+
+            // Psych class access is intentionally allow-listed: Lua mods can read
+            // the timing/preferences values they expect without exposing Rust internals.
+            let class_get_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "getPropertyFromClass",
+                lua.create_function(move |lua, (class, variable): (String, String)| {
+                    let path = class_property_path(&class, &variable);
+                    let value = path
+                        .and_then(|path| {
+                            class_get_shared
+                                .lock()
+                                .ok()
+                                .and_then(|state| state.properties.get(path).cloned())
+                        })
+                        .unwrap_or(ScriptValue::Nil);
+                    value.into_lua_value(lua)
+                })?,
+            )?;
+
+            let class_set_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "setPropertyFromClass",
+                lua.create_function(
+                    move |_lua, (class, variable, value): (String, String, Value)| {
+                        let Some(path) = class_property_path(&class, &variable) else {
+                            return Ok(false);
+                        };
+                        let value = ScriptValue::from_lua_value(value);
+                        let mut state = class_set_shared.lock().map_err(|_| {
+                            mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
+                        })?;
+                        state.properties.insert(path.to_string(), value.clone());
+                        state.pending_writes.push(LuaPropertyWrite {
+                            path: path.to_string(),
+                            value,
+                        });
+                        Ok(true)
+                    },
+                )?,
+            )?;
+
+            let song_position_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "getSongPosition",
+                lua.create_function(move |_lua, ()| {
+                    Ok(read_numeric_property(&song_position_shared, "songPosition").unwrap_or(0.0))
+                })?,
+            )?;
+
+            // Character group positions match Psych's boyfriendGroup/dadGroup/gfGroup.
+            let character_get_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "getCharacterX",
+                lua.create_function(move |lua, role: String| {
+                    let path = character_group_path(&role, "x");
+                    let value = character_get_shared
+                        .lock()
+                        .map_err(|_| {
+                            mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
+                        })?
+                        .properties
+                        .get(&path)
+                        .cloned()
+                        .unwrap_or(ScriptValue::Nil);
+                    value.into_lua_value(lua)
+                })?,
+            )?;
+
+            let character_get_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "getCharacterY",
+                lua.create_function(move |lua, role: String| {
+                    let path = character_group_path(&role, "y");
+                    let value = character_get_shared
+                        .lock()
+                        .map_err(|_| {
+                            mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
+                        })?
+                        .properties
+                        .get(&path)
+                        .cloned()
+                        .unwrap_or(ScriptValue::Nil);
+                    value.into_lua_value(lua)
+                })?,
+            )?;
+
+            let character_set_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "setCharacterX",
+                lua.create_function(move |_lua, (role, value): (String, f64)| {
+                    queue_numeric_property(
+                        &character_set_shared,
+                        character_group_path(&role, "x"),
+                        value,
+                    )
+                })?,
+            )?;
+
+            let character_set_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "setCharacterY",
+                lua.create_function(move |_lua, (role, value): (String, f64)| {
+                    queue_numeric_property(
+                        &character_set_shared,
+                        character_group_path(&role, "y"),
+                        value,
+                    )
+                })?,
+            )?;
+
+            // Camera position helpers use the same snapshot/write queue as setProperty.
+            let camera_get_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "getCameraScrollX",
+                lua.create_function(move |_lua, ()| {
+                    Ok(
+                        read_numeric_property(&camera_get_shared, "camGame.scroll.x")
+                            .unwrap_or(0.0)
+                            + (CANVAS_WIDTH * 0.5) as f64,
+                    )
+                })?,
+            )?;
+            let camera_get_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "getCameraScrollY",
+                lua.create_function(move |_lua, ()| {
+                    Ok(
+                        read_numeric_property(&camera_get_shared, "camGame.scroll.y")
+                            .unwrap_or(0.0)
+                            + (CANVAS_HEIGHT * 0.5) as f64,
+                    )
+                })?,
+            )?;
+            let camera_get_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "getCameraFollowX",
+                lua.create_function(move |_lua, ()| {
+                    Ok(read_numeric_property(&camera_get_shared, "camFollow.x").unwrap_or(0.0))
+                })?,
+            )?;
+            let camera_get_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "getCameraFollowY",
+                lua.create_function(move |_lua, ()| {
+                    Ok(read_numeric_property(&camera_get_shared, "camFollow.y").unwrap_or(0.0))
+                })?,
+            )?;
+
+            let camera_set_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "setCameraScroll",
+                lua.create_function(move |_lua, (x, y): (f64, f64)| {
+                    queue_numeric_property(
+                        &camera_set_shared,
+                        "camGame.scroll.x".into(),
+                        x - (CANVAS_WIDTH * 0.5) as f64,
+                    )?;
+                    queue_numeric_property(
+                        &camera_set_shared,
+                        "camGame.scroll.y".into(),
+                        y - (CANVAS_HEIGHT * 0.5) as f64,
+                    )
+                })?,
+            )?;
+
+            let camera_set_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "setCameraFollowPoint",
+                lua.create_function(move |_lua, (x, y): (f64, f64)| {
+                    queue_numeric_property(&camera_set_shared, "camFollow.x".into(), x)?;
+                    queue_numeric_property(&camera_set_shared, "camFollow.y".into(), y)
+                })?,
+            )?;
+
+            let camera_add_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "addCameraScroll",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    let x = number_arg(&args, 0).unwrap_or(0.0);
+                    let y = number_arg(&args, 1).unwrap_or(0.0);
+                    let current_x = read_numeric_property(&camera_add_shared, "camGame.scroll.x")
+                        .unwrap_or(0.0);
+                    let current_y = read_numeric_property(&camera_add_shared, "camGame.scroll.y")
+                        .unwrap_or(0.0);
+                    queue_numeric_property(
+                        &camera_add_shared,
+                        "camGame.scroll.x".into(),
+                        current_x + x,
+                    )?;
+                    queue_numeric_property(
+                        &camera_add_shared,
+                        "camGame.scroll.y".into(),
+                        current_y + y,
+                    )
+                })?,
+            )?;
+
+            let camera_add_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "addCameraFollowPoint",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    let x = number_arg(&args, 0).unwrap_or(0.0);
+                    let y = number_arg(&args, 1).unwrap_or(0.0);
+                    let current_x =
+                        read_numeric_property(&camera_add_shared, "camFollow.x").unwrap_or(0.0);
+                    let current_y =
+                        read_numeric_property(&camera_add_shared, "camFollow.y").unwrap_or(0.0);
+                    queue_numeric_property(
+                        &camera_add_shared,
+                        "camFollow.x".into(),
+                        current_x + x,
+                    )?;
+                    queue_numeric_property(&camera_add_shared, "camFollow.y".into(), current_y + y)
+                })?,
+            )?;
+
+            // Psych score/health helpers update the live property snapshot immediately.
+            register_score_helpers(lua, &shared)?;
+
+            let set_shared = Arc::clone(&shared);
+            let set_property =
+                lua.create_function(move |_lua, (path, value): (String, Value)| {
+                    if path.trim().is_empty() {
+                        return Err(mlua::Error::RuntimeError(
+                            "setProperty requires a non-empty property path".into(),
+                        ));
+                    }
+
+                    let value = ScriptValue::from_lua_value(value);
+                    let mut state = set_shared.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
+                    })?;
+                    state.properties.insert(path.clone(), value.clone());
+                    if state.lua_sprite_properties.contains_key(&path) {
+                        state
+                            .lua_sprite_properties
+                            .insert(path.clone(), value.clone());
+                    }
+                    state.pending_writes.push(LuaPropertyWrite { path, value });
+                    Ok(())
+                })?;
+            lua.globals().set("setProperty", set_property)?;
+
+            let get_group_shared = Arc::clone(&shared);
+            let get_group = lua.create_function(
+                move |lua, (group, index, property): (String, usize, String)| {
+                    let group = normalize_group_name(&group);
+                    let value = {
+                        let mut state = get_group_shared.lock().map_err(|_| {
+                            mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
+                        })?;
+                        let note_property_is_static = matches!(
+                            property.as_str(),
+                            "strumTime"
+                                | "noteData"
+                                | "mustPress"
+                                | "sustainLength"
+                                | "noteType"
+                                | "animSuffix"
+                                | "gfNote"
+                                | "noAnimation"
+                                | "noMissAnimation"
+                                | "hitCausesMiss"
+                                | "ignoreNote"
+                                | "lowPriority"
+                                | "hitHealth"
+                                | "missHealth"
+                                | "sustainMissHealth"
+                                | "noteSplashDisabled"
+                                | "isSustainNote"
+                        );
+                        if group == "strumLineNotes" || group == "notes" && !note_property_is_static
+                        {
+                            state
+                                .requested_group_indices
+                                .entry(group.to_string())
+                                .or_default()
+                                .insert(index);
+                        }
+                        state
+                            .groups
+                            .get(group)
+                            .and_then(|items| items.get(index))
+                            .and_then(|item| item.get(&property))
+                            .cloned()
+                            .unwrap_or(ScriptValue::Nil)
+                    };
+                    value.into_lua_value(lua)
+                },
+            )?;
+            lua.globals().set("getPropertyFromGroup", get_group)?;
+
+            let set_group_shared = Arc::clone(&shared);
+            let set_group = lua.create_function(
+                move |_lua, (group, index, property, value): (String, usize, String, Value)| {
+                    let group = normalize_group_name(&group);
+                    if !matches!(group, "notes" | "strumLineNotes") || property.trim().is_empty() {
+                        return Ok(());
+                    }
+
+                    let value = ScriptValue::from_lua_value(value);
+                    let mut state = set_group_shared.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
+                    })?;
+                    state
+                        .requested_group_indices
+                        .entry(group.to_string())
+                        .or_default()
+                        .insert(index);
+                    if let Some(item) = state
+                        .groups
+                        .get_mut(group)
+                        .and_then(|items| items.get_mut(index))
+                    {
+                        item.insert(property.clone(), value.clone());
+                        let path = format!("{group}[{index}].{property}");
+                        state.pending_writes.push(LuaPropertyWrite { path, value });
+                    }
+                    Ok(())
+                },
+            )?;
+            lua.globals().set("setPropertyFromGroup", set_group)?;
+
+            Ok(())
+        });
+    }
+
+    /// Creates an immediately readable property mirror for a pending Lua sprite.
+    /// The GPU-backed sprite itself is still created after the Lua callback returns.
+    pub fn seed_lua_sprite(&self, tag: &str, x: f32, y: f32, width: f32, height: f32) {
+        if let Ok(mut state) = self.state.lock() {
+            let prefix = format!("{tag}.");
+            state
+                .lua_sprite_properties
+                .retain(|path, _| !path.starts_with(&prefix));
+            state
+                .lua_sprite_dimensions
+                .insert(tag.to_string(), (width.max(1.0), height.max(1.0)));
+            for (property, value) in [
+                ("x", ScriptValue::Number(x as f64)),
+                ("y", ScriptValue::Number(y as f64)),
+                ("alpha", ScriptValue::Number(1.0)),
+                ("angle", ScriptValue::Number(0.0)),
+                ("visible", ScriptValue::Boolean(true)),
+                ("scale.x", ScriptValue::Number(1.0)),
+                ("scale.y", ScriptValue::Number(1.0)),
+                ("scrollFactor.x", ScriptValue::Number(1.0)),
+                ("scrollFactor.y", ScriptValue::Number(1.0)),
+                ("offset.x", ScriptValue::Number(0.0)),
+                ("offset.y", ScriptValue::Number(0.0)),
+            ] {
+                state
+                    .lua_sprite_properties
+                    .insert(format!("{tag}.{property}"), value);
+            }
+        }
+    }
+
+    /// Mirrors an immediate Lua-side property mutation until its queued command
+    /// is applied to the real sprite after the callback finishes.
+    pub fn set_lua_sprite_property(&self, tag: &str, property: &str, value: ScriptValue) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.lua_sprite_dimensions.contains_key(tag) {
+                state
+                    .lua_sprite_properties
+                    .insert(format!("{tag}.{property}"), value);
+            }
+        }
+    }
+
+    pub fn set_lua_sprite_scale(&self, tag: &str, x: f32, y: f32) {
+        self.set_lua_sprite_property(tag, "scale.x", ScriptValue::Number(x as f64));
+        self.set_lua_sprite_property(tag, "scale.y", ScriptValue::Number(y as f64));
+    }
+
+    pub fn set_lua_sprite_dimensions(&self, tag: &str, width: f32, height: f32) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(dimensions) = state.lua_sprite_dimensions.get_mut(tag) {
+                *dimensions = (width.max(1.0), height.max(1.0));
+            }
+        }
+    }
+
+    pub fn set_lua_sprite_graphic_size(&self, tag: &str, width: f32, height: f32) {
+        if width <= 0.0 && height <= 0.0 {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let Some((base_width, base_height)) = state.lua_sprite_dimensions.get(tag).copied() else {
+            return;
+        };
+        let proportional_scale = if width > 0.0 {
+            width / base_width
+        } else {
+            height / base_height
+        };
+        let scale_x = if width > 0.0 {
+            width / base_width
+        } else {
+            proportional_scale
+        };
+        let scale_y = if height > 0.0 {
+            height / base_height
+        } else {
+            proportional_scale
+        };
+        state.lua_sprite_properties.insert(
+            format!("{tag}.scale.x"),
+            ScriptValue::Number(scale_x as f64),
+        );
+        state.lua_sprite_properties.insert(
+            format!("{tag}.scale.y"),
+            ScriptValue::Number(scale_y as f64),
+        );
+    }
+
+    pub fn center_lua_sprite(&self, tag: &str, axes: &str, screen_width: f32, screen_height: f32) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let Some((width, height)) = state.lua_sprite_dimensions.get(tag).copied() else {
+            return;
+        };
+        let scale_x = match state.lua_sprite_properties.get(&format!("{tag}.scale.x")) {
+            Some(ScriptValue::Number(value)) => *value as f32,
+            Some(ScriptValue::Integer(value)) => *value as f32,
+            _ => 1.0,
+        };
+        let scale_y = match state.lua_sprite_properties.get(&format!("{tag}.scale.y")) {
+            Some(ScriptValue::Number(value)) => *value as f32,
+            Some(ScriptValue::Integer(value)) => *value as f32,
+            _ => 1.0,
+        };
+        let axes = axes.trim().to_ascii_lowercase();
+        if axes == "x" || axes == "xy" || axes.is_empty() {
+            state.lua_sprite_properties.insert(
+                format!("{tag}.x"),
+                ScriptValue::Number(((screen_width - width * scale_x.abs()) * 0.5) as f64),
+            );
+        }
+        if axes == "y" || axes == "xy" || axes.is_empty() {
+            state.lua_sprite_properties.insert(
+                format!("{tag}.y"),
+                ScriptValue::Number(((screen_height - height * scale_y.abs()) * 0.5) as f64),
+            );
+        }
+        if axes != "x" && axes != "y" && axes != "xy" && !axes.is_empty() {
+            state.lua_sprite_properties.insert(
+                format!("{tag}.x"),
+                ScriptValue::Number(((screen_width - width * scale_x.abs()) * 0.5) as f64),
+            );
+            state.lua_sprite_properties.insert(
+                format!("{tag}.y"),
+                ScriptValue::Number(((screen_height - height * scale_y.abs()) * 0.5) as f64),
+            );
+        }
+    }
+
+    pub fn remove_lua_sprite(&self, tag: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            let prefix = format!("{tag}.");
+            state
+                .lua_sprite_properties
+                .retain(|path, _| !path.starts_with(&prefix));
+            state.lua_sprite_dimensions.remove(tag);
+        }
+    }
+
+    pub fn clear_lua_sprites(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.lua_sprite_properties.clear();
+            state.lua_sprite_dimensions.clear();
+        }
+    }
+
+    /// Replaces the readable scalar snapshot with current PlayState values.
+    pub fn update_snapshot(&self, properties: HashMap<String, ScriptValue>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.properties = properties;
+        }
+    }
+
+    /// Replaces complete group snapshots. Used when a chart is first loaded
+    /// or its note vector changes length.
+    pub fn update_groups(&self, groups: HashMap<String, LuaPropertyGroup>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.groups = groups;
+        }
+    }
+
+    /// Mirrors PlayState's note-vector retain operation in the Lua group
+    /// cache, so cleanup does not allocate a fresh HashMap for every note.
+    pub fn retain_group_entries(&self, group: &str, keep: &[bool]) {
+        let group = normalize_group_name(group);
+        if group == "unsupported" {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(items) = state.groups.get_mut(group) {
+                let mut index = 0usize;
+                items.retain(|_| {
+                    let retain = keep.get(index).copied().unwrap_or(false);
+                    index += 1;
+                    retain
+                });
+            }
+
+            if let Some(requested) = state.requested_group_indices.get_mut(group) {
+                let mut remapped = HashSet::with_capacity(requested.len());
+                let mut new_index = 0usize;
+                for (old_index, retain) in keep.iter().copied().enumerate() {
+                    if retain {
+                        if requested.contains(&old_index) {
+                            remapped.insert(new_index);
+                        }
+                        new_index += 1;
+                    }
+                }
+                *requested = remapped;
+            }
+        }
+    }
+
+    /// Returns only the note/receptor indices that Lua requested since the
+    /// previous refresh, avoiding a complete 8k-note snapshot every frame.
+    pub fn take_requested_group_indices(&self) -> HashMap<String, Vec<usize>> {
+        self.state
+            .lock()
+            .map(|mut state| {
+                std::mem::take(&mut state.requested_group_indices)
+                    .into_iter()
+                    .map(|(group, indices)| {
+                        let mut indices = indices.into_iter().collect::<Vec<_>>();
+                        indices.sort_unstable();
+                        (group, indices)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Refreshes only selected zero-based entries without rebuilding the
+    /// other thousands of note records.
+    pub fn update_group_entries(
+        &self,
+        groups: HashMap<String, Vec<(usize, HashMap<String, ScriptValue>)>>,
+    ) {
+        if let Ok(mut state) = self.state.lock() {
+            for (group, updates) in groups {
+                let items = state.groups.entry(group).or_default();
+                for (index, properties) in updates {
+                    if index >= items.len() {
+                        items.resize_with(index + 1, HashMap::new);
+                    }
+                    items[index] = properties;
+                }
+            }
+        }
+    }
+
+    /// Takes writes after a callback so Rust can safely apply them to PlayState.
+    pub fn take_writes(&self) -> Vec<LuaPropertyWrite> {
+        self.state
+            .lock()
+            .map(|mut state| std::mem::take(&mut state.pending_writes))
+            .unwrap_or_default()
+    }
+}
+
+fn character_group_path(role: &str, axis: &str) -> String {
+    let group = match role.trim().to_ascii_lowercase().as_str() {
+        "dad" | "opponent" => "dadGroup",
+        "gf" | "girlfriend" => "gfGroup",
+        _ => "boyfriendGroup",
+    };
+    format!("{group}.{axis}")
+}
+
+fn read_numeric_property(shared: &Arc<Mutex<LuaPropertyBridgeState>>, path: &str) -> Option<f64> {
+    let state = shared.lock().ok()?;
+    match state.properties.get(path)? {
+        ScriptValue::Integer(value) => Some(*value as f64),
+        ScriptValue::Number(value) if value.is_finite() => Some(*value),
+        _ => None,
+    }
+}
+
+fn queue_numeric_property(
+    shared: &Arc<Mutex<LuaPropertyBridgeState>>,
+    path: String,
+    value: f64,
+) -> mlua::Result<()> {
+    if !value.is_finite() || path.trim().is_empty() {
+        return Ok(());
+    }
+    let value = ScriptValue::Number(value);
+    let mut state = shared
+        .lock()
+        .map_err(|_| mlua::Error::RuntimeError("Lua property bridge lock poisoned".into()))?;
+    state.properties.insert(path.clone(), value.clone());
+    state.pending_writes.push(LuaPropertyWrite { path, value });
+    Ok(())
+}
+
+fn queue_string_property(
+    shared: &Arc<Mutex<LuaPropertyBridgeState>>,
+    path: String,
+    value: String,
+) -> mlua::Result<()> {
+    if path.trim().is_empty() {
+        return Ok(());
+    }
+    let value = ScriptValue::String(value);
+    let mut state = shared
+        .lock()
+        .map_err(|_| mlua::Error::RuntimeError("Lua property bridge lock poisoned".into()))?;
+    state.properties.insert(path.clone(), value.clone());
+    state.pending_writes.push(LuaPropertyWrite { path, value });
+    Ok(())
+}
+
+fn number_arg(args: &[Value], index: usize) -> Option<f64> {
+    match args.get(index)? {
+        Value::Integer(value) => Some(*value as f64),
+        Value::Number(value) if value.is_finite() => Some(*value),
+        _ => None,
+    }
+}
+
+fn register_score_helpers(
+    lua: &Lua,
+    shared: &Arc<Mutex<LuaPropertyBridgeState>>,
+) -> mlua::Result<()> {
+    for (name, path) in [
+        ("addScore", "songScore"),
+        ("addMisses", "songMisses"),
+        ("addHits", "songHits"),
+    ] {
+        let shared = Arc::clone(shared);
+        lua.globals().set(
+            name,
+            lua.create_function(move |_lua, amount: f64| {
+                let current = read_numeric_property(&shared, path).unwrap_or(0.0);
+                queue_numeric_property(&shared, path.to_string(), current + amount)
+            })?,
+        )?;
+    }
+
+    let update_shared = Arc::clone(shared);
+    lua.globals().set(
+        "updateScoreText",
+        lua.create_function(move |_lua, ()| {
+            queue_numeric_property(&update_shared, "__updateScoreText".to_string(), 1.0)
+        })?,
+    )?;
+
+    for (name, path) in [
+        ("setScore", "songScore"),
+        ("setMisses", "songMisses"),
+        ("setHits", "songHits"),
+        ("setHealth", "health"),
+        ("setRatingPercent", "ratingPercent"),
+    ] {
+        let shared = Arc::clone(shared);
+        lua.globals().set(
+            name,
+            lua.create_function(move |_lua, value: f64| {
+                queue_numeric_property(&shared, path.to_string(), value)
+            })?,
+        )?;
+    }
+
+    let shared_health = Arc::clone(shared);
+    lua.globals().set(
+        "addHealth",
+        lua.create_function(move |_lua, amount: f64| {
+            let current = read_numeric_property(&shared_health, "health").unwrap_or(0.0);
+            queue_numeric_property(&shared_health, "health".to_string(), current + amount)
+        })?,
+    )?;
+
+    let shared_health = Arc::clone(shared);
+    lua.globals().set(
+        "getHealth",
+        lua.create_function(move |_lua, ()| {
+            Ok(read_numeric_property(&shared_health, "health").unwrap_or(0.0))
+        })?,
+    )?;
+
+    for (name, path) in [("setRatingName", "ratingName"), ("setRatingFC", "ratingFC")] {
+        let shared = Arc::clone(shared);
+        lua.globals().set(
+            name,
+            lua.create_function(move |_lua, value: String| {
+                queue_string_property(&shared, path.to_string(), value)
+            })?,
+        )?;
+    }
+    Ok(())
+}
+
+fn class_property_path(class: &str, variable: &str) -> Option<&'static str> {
+    let class = class.trim().rsplit('.').next()?.to_ascii_lowercase();
+    let variable = variable.trim().to_ascii_lowercase();
+    match class.as_str() {
+        "conductor" => match variable.as_str() {
+            "songposition" => Some("songPosition"),
+            "safezoneoffset" => Some("safeZoneOffset"),
+            "crochet" => Some("crochet"),
+            "stepcrochet" => Some("stepCrochet"),
+            "bpm" => Some("bpm"),
+            _ => None,
+        },
+        "playstate" => match variable.as_str() {
+            "song.song" | "song" => Some("songName"),
+            "song.sawbladesmode" => Some("sawbladesMode"),
+            "song.pendulummode" => Some("pendulumMode"),
+            "isstorymode" => Some("isStoryMode"),
+            "chartingmode" => Some("chartingMode"),
+            "playbackrate" => Some("playbackRate"),
+            _ => None,
+        },
+        "clientprefs" => match variable.as_str() {
+            "data.sickwindow" | "sickwindow" => Some("sickWindow"),
+            "data.goodwindow" | "goodwindow" => Some("goodWindow"),
+            "data.badwindow" | "badwindow" => Some("badWindow"),
+            "data.noteoffset" | "noteoffset" => Some("noteOffset"),
+            "data.ratingoffset" | "ratingoffset" => Some("ratingOffset"),
+            "data.healthbaralpha" | "healthbaralpha" => Some("healthBarAlpha"),
+            "data.lowquality" | "lowquality" => Some("lowQuality"),
+            "data.noreset" | "noreset" => Some("noReset"),
+            "data.antialiasing" | "antialiasing" => Some("antialiasing"),
+            "data.globalantialiasing" | "globalantialiasing" => Some("globalAntialiasing"),
+            "data.combooffset.0" => Some("comboOffset0"),
+            "data.combooffset.1" => Some("comboOffset1"),
+            "data.ratingsalpha" | "ratingsalpha" => Some("ratingsAlpha"),
+            "data.gameplaysettings.botplay" => Some("botPlay"),
+            "data.gameplaysettings.practice" => Some("practiceMode"),
+            _ => None,
+        },
+        "flxg" => match variable.as_str() {
+            "sound.music.volume" => Some("luaMusicVolume"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn normalize_group_name(group: &str) -> &'static str {
+    if group.eq_ignore_ascii_case("notes") {
+        "notes"
+    } else if group.eq_ignore_ascii_case("strumLineNotes") {
+        "strumLineNotes"
+    } else {
+        "unsupported"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::script_runtime::ScriptRuntimeConfig;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rust-engine-lua-property-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn note_group_compaction_preserves_order_and_remaps_requested_indices() {
+        let bridge = LuaPropertyBridge::default();
+        let first = HashMap::from([(
+            "noteType".to_string(),
+            ScriptValue::String("first".to_string()),
+        )]);
+        let second = HashMap::from([(
+            "noteType".to_string(),
+            ScriptValue::String("second".to_string()),
+        )]);
+        bridge.update_groups(HashMap::from([("notes".to_string(), vec![first, second])]));
+
+        {
+            let mut state = bridge.state.lock().unwrap();
+            state
+                .requested_group_indices
+                .entry("notes".to_string())
+                .or_default()
+                .insert(1);
+        }
+
+        bridge.retain_group_entries("notes", &[false, true]);
+
+        let state = bridge.state.lock().unwrap();
+        let notes = state.groups.get("notes").unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes[0].get("noteType"),
+            Some(&ScriptValue::String("second".to_string()))
+        );
+        assert_eq!(
+            state.requested_group_indices.get("notes").unwrap(),
+            &HashSet::from([0])
+        );
+    }
+
+    #[test]
+    fn get_and_set_property_are_available_before_on_create() {
+        let directory = TestDirectory::new();
+        let script_path = directory.0.join("api.lua");
+        fs::write(
+            &script_path,
+            r#"
+                observed_before = getProperty("health")
+                setProperty("health", 1.75)
+                observed_after = getProperty("health")
+                function onCreate()
+                    created_with = getProperty("health")
+                end
+            "#,
+        )
+        .unwrap();
+
+        let bridge = LuaPropertyBridge::default();
+        let mut manager = ScriptManager::new(ScriptRuntimeConfig::default());
+        bridge.register_api(&mut manager);
+        bridge.update_snapshot(HashMap::from([(
+            "health".to_string(),
+            ScriptValue::Number(1.25),
+        )]));
+
+        manager.load_script(&script_path).unwrap();
+        let script = &manager.scripts()[0];
+        assert_eq!(
+            script.get_global("observed_before").unwrap(),
+            ScriptValue::Number(1.25)
+        );
+        assert_eq!(
+            script.get_global("observed_after").unwrap(),
+            ScriptValue::Number(1.75)
+        );
+        assert_eq!(
+            script.get_global("created_with").unwrap(),
+            ScriptValue::Number(1.75)
+        );
+
+        let writes = bridge.take_writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].path, "health");
+        assert_eq!(writes[0].value, ScriptValue::Number(1.75));
+    }
+
+    #[test]
+    fn group_properties_are_readable_and_setters_queue_a_zero_based_write() {
+        let directory = TestDirectory::new();
+        let script_path = directory.0.join("groups.lua");
+        fs::write(
+            &script_path,
+            r#"
+                first_note_x = getPropertyFromGroup("notes", 0, "x")
+                receptor_y = getPropertyFromGroup("strumLineNotes", 1, "y")
+                setPropertyFromGroup("notes", 0, "alpha", 0.25)
+                after_set = getPropertyFromGroup("notes", 0, "alpha")
+            "#,
+        )
+        .unwrap();
+
+        let bridge = LuaPropertyBridge::default();
+        let mut manager = ScriptManager::new(ScriptRuntimeConfig::default());
+        bridge.register_api(&mut manager);
+        bridge.update_groups(HashMap::from([
+            (
+                "notes".to_string(),
+                vec![HashMap::from([
+                    ("x".to_string(), ScriptValue::Number(120.0)),
+                    ("alpha".to_string(), ScriptValue::Number(1.0)),
+                ])],
+            ),
+            (
+                "strumLineNotes".to_string(),
+                vec![
+                    HashMap::new(),
+                    HashMap::from([("y".to_string(), ScriptValue::Number(50.0))]),
+                ],
+            ),
+        ]));
+
+        manager.load_script(&script_path).unwrap();
+        let script = &manager.scripts()[0];
+        assert_eq!(
+            script.get_global("first_note_x").unwrap(),
+            ScriptValue::Integer(120)
+        );
+        assert_eq!(
+            script.get_global("receptor_y").unwrap(),
+            ScriptValue::Integer(50)
+        );
+        assert_eq!(
+            script.get_global("after_set").unwrap(),
+            ScriptValue::Number(0.25)
+        );
+
+        let writes = bridge.take_writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].path, "notes[0].alpha");
+        assert_eq!(writes[0].value, ScriptValue::Number(0.25));
+    }
+
+    #[test]
+    fn psych_class_access_and_song_position_match_expected_psych_paths() {
+        let directory = TestDirectory::new();
+        let script_path = directory.0.join("classes.lua");
+        fs::write(
+            &script_path,
+            r#"
+                song_position = getSongPosition()
+                conductor_position = getPropertyFromClass('backend.Conductor', 'songPosition')
+                safe_zone = getPropertyFromClass('backend.Conductor', 'safeZoneOffset')
+                sick_window = getPropertyFromClass('backend.ClientPrefs', 'data.sickWindow')
+                note_offset = getPropertyFromClass('backend.ClientPrefs', 'data.noteOffset')
+                unknown_value = getPropertyFromClass('os.execute', 'anything')
+            "#,
+        )
+        .unwrap();
+
+        let bridge = LuaPropertyBridge::default();
+        let mut manager = ScriptManager::new(ScriptRuntimeConfig::default());
+        bridge.register_api(&mut manager);
+        bridge.update_snapshot(HashMap::from([
+            ("songPosition".into(), ScriptValue::Number(1250.0)),
+            ("safeZoneOffset".into(), ScriptValue::Number(166.0)),
+            ("sickWindow".into(), ScriptValue::Number(45.0)),
+            ("noteOffset".into(), ScriptValue::Number(-12.0)),
+        ]));
+
+        manager.load_script(&script_path).unwrap();
+        let script = &manager.scripts()[0];
+        for (name, expected) in [
+            ("song_position", 1250.0),
+            ("conductor_position", 1250.0),
+            ("safe_zone", 166.0),
+            ("sick_window", 45.0),
+            ("note_offset", -12.0),
+        ] {
+            let value = script.get_global(name).unwrap();
+            let actual = match value {
+                ScriptValue::Number(value) => value,
+                ScriptValue::Integer(value) => value as f64,
+                other => panic!("{name} returned {other:?}"),
+            };
+            assert!((actual - expected).abs() < 0.0001);
+        }
+        assert_eq!(
+            script.get_global("unknown_value").unwrap(),
+            ScriptValue::Nil
+        );
+    }
+
+    #[test]
+    fn psych_character_camera_score_and_health_helpers_read_and_queue_live_values() {
+        let directory = TestDirectory::new();
+        let script_path = directory.0.join("gameplay.lua");
+        fs::write(
+            &script_path,
+            r#"
+                bf_x = getCharacterX('boyfriend')
+                bf_y = getCharacterY('bf')
+                setCharacterX('dad', 150)
+                dad_x = getCharacterX('opponent')
+                setCharacterY('girlfriend', 230)
+                gf_y = getCharacterY('gf')
+
+                setCameraScroll(700, 400)
+                scroll_x = getCameraScrollX()
+                scroll_y = getCameraScrollY()
+                addCameraScroll(10, -5)
+                scroll_x_after = getCameraScrollX()
+                scroll_y_after = getCameraScrollY()
+
+                setCameraFollowPoint(900, 350)
+                addCameraFollowPoint(15, -10)
+                follow_x = getCameraFollowX()
+                follow_y = getCameraFollowY()
+
+                addScore(30)
+                setScore(200)
+                addMisses(3)
+                setMisses(6)
+                addHits(10)
+                setHits(90)
+                setHealth(0.5)
+                addHealth(0.25)
+                health_after = getHealth()
+                setRatingPercent(0.88)
+                setRatingName('Sick!')
+                setRatingFC('FC')
+                updateScoreText()
+            "#,
+        )
+        .unwrap();
+
+        let bridge = LuaPropertyBridge::default();
+        let mut manager = ScriptManager::new(ScriptRuntimeConfig::default());
+        bridge.register_api(&mut manager);
+        bridge.update_snapshot(HashMap::from([
+            ("boyfriendGroup.x".into(), ScriptValue::Number(25.0)),
+            ("boyfriendGroup.y".into(), ScriptValue::Number(35.0)),
+            ("dadGroup.x".into(), ScriptValue::Number(100.0)),
+            ("dadGroup.y".into(), ScriptValue::Number(110.0)),
+            ("gfGroup.x".into(), ScriptValue::Number(200.0)),
+            ("gfGroup.y".into(), ScriptValue::Number(210.0)),
+            ("camGame.scroll.x".into(), ScriptValue::Number(0.0)),
+            ("camGame.scroll.y".into(), ScriptValue::Number(0.0)),
+            ("camFollow.x".into(), ScriptValue::Number(640.0)),
+            ("camFollow.y".into(), ScriptValue::Number(360.0)),
+            ("songScore".into(), ScriptValue::Integer(100)),
+            ("songMisses".into(), ScriptValue::Integer(2)),
+            ("songHits".into(), ScriptValue::Integer(80)),
+            ("health".into(), ScriptValue::Number(1.0)),
+            ("ratingPercent".into(), ScriptValue::Number(0.5)),
+            ("ratingName".into(), ScriptValue::String("?".into())),
+            ("ratingFC".into(), ScriptValue::String("Clear".into())),
+        ]));
+
+        assert!(manager.load_script(&script_path).unwrap());
+        let script = &manager.scripts()[0];
+        for (name, expected) in [
+            ("bf_x", 25.0),
+            ("bf_y", 35.0),
+            ("dad_x", 150.0),
+            ("gf_y", 230.0),
+            ("scroll_x", 700.0),
+            ("scroll_y", 400.0),
+            ("scroll_x_after", 710.0),
+            ("scroll_y_after", 395.0),
+            ("follow_x", 915.0),
+            ("follow_y", 340.0),
+            ("health_after", 0.75),
+        ] {
+            let actual = script.get_global(name).unwrap();
+            let number = match actual {
+                ScriptValue::Number(value) => value,
+                ScriptValue::Integer(value) => value as f64,
+                other => panic!("{name} returned {other:?}"),
+            };
+            assert!(
+                (number - expected).abs() < 0.0001,
+                "{name}: {number} != {expected}"
+            );
+        }
+
+        let writes = bridge.take_writes();
+        let has_write = |path: &str| writes.iter().any(|write| write.path == path);
+        for path in [
+            "dadGroup.x",
+            "gfGroup.y",
+            "camGame.scroll.x",
+            "camGame.scroll.y",
+            "camFollow.x",
+            "camFollow.y",
+            "songScore",
+            "songMisses",
+            "songHits",
+            "health",
+            "ratingPercent",
+            "ratingName",
+            "ratingFC",
+            "__updateScoreText",
+        ] {
+            assert!(has_write(path), "missing queued write for {path}");
+        }
+    }
+}
