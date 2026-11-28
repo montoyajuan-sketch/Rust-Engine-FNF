@@ -1285,6 +1285,9 @@ pub struct PlayState {
     pub timeTxt: HudText,
     pub botplayTxt: HudText,
     pub comboGroup: Vec<HudPopup>,
+    /// Cached judgement HUD textures, keyed by asset name. Botplay can hit
+    /// many notes per frame, so reloading these PNGs per note caused lag.
+    popupTextures: HashMap<String, Option<Texture2D>>,
     pub scoreTxtTween: f32,
 
     // PlayState note system. These render directly in screen space; no Game Camera.
@@ -1591,6 +1594,7 @@ impl PlayState {
             timeTxt,
             botplayTxt,
             comboGroup: Vec::new(),
+            popupTextures: HashMap::new(),
             scoreTxtTween: 0.0,
             notes: Vec::new(),
             strumLineNotes: Vec::new(),
@@ -5445,6 +5449,9 @@ impl PlayState {
         // Psych PlayState loads stageUI from StageData before spawning notes
         // or splashes; this also selects the pre-baked pixel splash atlas.
         self.setStageUI(&stage_data.stageUI).await;
+        // Load judgement HUD textures once during the loading screen instead
+        // of hitting the disk on every note, especially during Botplay.
+        self.preload_judgement_textures().await;
         let opponent_base = if chart.player2.to_ascii_lowercase().starts_with("gf") {
             stage_data.girlfriend
         } else {
@@ -5634,6 +5641,8 @@ impl PlayState {
         for rating in &mut self.ratingsData {
             rating.hits = old_hits.get(&rating.name).copied().unwrap_or(0);
         }
+        // Rating images can change with preferences/mods; reload lazily.
+        self.popupTextures.clear();
         let base_safe_zone = (166.0 * (self.ClientPrefs.data.safeFrames / 10.0)).clamp(20.0, 400.0);
         self.playbackRate = self.ClientPrefs.data.songspeed.clamp(0.5, 3.0);
         self.safeZoneOffset = base_safe_zone * self.playbackRate;
@@ -5829,6 +5838,20 @@ impl PlayState {
             return;
         };
 
+        self.hit_note_index(index, false, true).await;
+    }
+
+    /// Applies one already-selected player-side hit. Botplay calls this with
+    /// note indices collected in the main note loop, matching the opponent
+    /// autoplay path instead of rescanning every note per lane.
+    async fn hit_note_index(&mut self, index: usize, defer_rating: bool, play_sound: bool) -> bool {
+        let Some(note) = self.notes.get(index) else {
+            return false;
+        };
+        let lane = note.noteData.min(3);
+        let opponent_play = self.ClientPrefs.data.opponentplay;
+        let controlled_side = if opponent_play { 0 } else { 1 };
+
         if let Some(strum) = self
             .strumLineNotes
             .iter_mut()
@@ -5927,7 +5950,7 @@ impl PlayState {
             if !noteSplashDisabled && sustainLength <= 0.0 {
                 self.spawn_note_splash_with_style(lane, controlled_side, noteType == "Hurt Note");
             }
-            return;
+            return false;
         }
 
         if self.onlineMultiplayer {
@@ -5944,7 +5967,9 @@ impl PlayState {
         }
         // The hitsound belongs to a successful player note hit (including
         // Botplay), never to ghost taps, misses, or Hurt Notes.
-        self.play_hitsound();
+        if play_sound {
+            self.play_hitsound();
+        }
 
         if sustainLength > 0.0 {
             self.spawn_note_hold_cover(lane, controlled_side, strumTime);
@@ -5995,10 +6020,11 @@ impl PlayState {
                 ScriptValue::Boolean(isSustainNote),
             ],
         );
-        self.popUpScore(strumTime, false).await;
+        self.pop_up_score(strumTime, false, defer_rating).await;
         if self.lastJudgementNoteSplash && !noteSplashDisabled {
             self.spawn_note_splash(lane, controlled_side);
         }
+        true
     }
 
     pub fn take_online_events(&mut self) -> Vec<serde_json::Value> {
@@ -7097,8 +7123,10 @@ impl PlayState {
         }
 
         // Psych Botplay automatically presses every player note at its
-        // scheduled hit time. It still uses hitNote(), so character, receptor,
-        // sustain, splash and judgement behavior remain shared with human input.
+        // scheduled hit time. Collect note indices in the same pass that
+        // already walks the active window, then apply them in one batch.
+        // This mirrors opponent autoplay and avoids hitNote's O(n) search.
+        let mut botplayHits = Vec::new();
         let mut effectiveHeldLanes = if self.cpuControlled {
             [false; 4]
         } else {
@@ -7119,35 +7147,39 @@ impl PlayState {
             self.notesSortedByStrumTime,
         );
         if self.cpuControlled {
-            let botplay_note_end = note_due_end;
-            for note in &mut self.notes[active_start..botplay_note_end] {
-                note.updateTiming(self.songPosition, self.safeZoneOffset);
+            let botplay_stunned = self
+                .boyfriendCharacter
+                .as_ref()
+                .is_some_and(|character| character.stunned);
+            if !botplay_stunned {
+                for (relative_index, note) in self.notes[active_start..note_due_end]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    note.updateTiming(self.songPosition, self.safeZoneOffset);
+                    if !note.ignoreNote
+                        && psych_botplay_note_ready(
+                            online_is_local_note(
+                                note.mustPress,
+                                self.onlineMultiplayer,
+                                self.onlineRoleOpponent,
+                            ),
+                            note.wasGoodHit,
+                            note.missed,
+                            note.canBeHit,
+                            note.strumTime,
+                            self.songPosition,
+                        )
+                    {
+                        note.wasGoodHit = true;
+                        note.holding = note.sustainLength > 0.0;
+                        note.sustainHitUntil = note.strumTime;
+                        botplayHits.push(active_start + relative_index);
+                    }
+                }
             }
-            let bot_lanes: Vec<usize> = self.notes[active_start..botplay_note_end]
-                .iter()
-                .filter(|note| !note.ignoreNote)
-                .filter(|note| {
-                    psych_botplay_note_ready(
-                        online_is_local_note(
-                            note.mustPress,
-                            self.onlineMultiplayer,
-                            self.onlineRoleOpponent,
-                        ),
-                        note.wasGoodHit,
-                        note.missed,
-                        note.canBeHit,
-                        note.strumTime,
-                        self.songPosition,
-                    )
-                })
-                .map(|note| note.noteData.min(3))
-                .collect();
 
-            for lane in bot_lanes {
-                self.hitNote(lane).await;
-            }
-
-            for note in &self.notes[active_start..botplay_note_end] {
+            for note in &self.notes[active_start..note_due_end] {
                 if online_is_local_note(
                     note.mustPress,
                     self.onlineMultiplayer,
@@ -7330,6 +7362,20 @@ impl PlayState {
             if is_local_note && note.wasGoodHit && note.sustainLength > 0.0 {
                 note.alpha = if note.sustainBroken { 0.35 } else { 1.0 };
             }
+        }
+
+        // Apply Botplay hits in one batch. Cached popup textures plus one
+        // rating recalculation and one hitsound per frame keep dense charts
+        // responsive while preserving player-side feedback.
+        let mut botplay_normal_hits = 0usize;
+        for index in botplayHits {
+            if self.hit_note_index(index, true, false).await {
+                botplay_normal_hits += 1;
+            }
+        }
+        if botplay_normal_hits > 0 {
+            self.play_hitsound();
+            self.RecalculateRating(false);
         }
 
         for index in sustainHits {
@@ -8530,7 +8576,59 @@ impl PlayState {
         self.scoreTxtTween = 0.2;
     }
 
+    /// Loads the judgement HUD textures once per song. Botplay can hit many
+    /// notes in a single frame; loading these PNGs for every note caused
+    /// disk I/O spikes and frame drops.
+    async fn preload_judgement_textures(&mut self) {
+        let ui_folder = if self.stageUI != "normal" {
+            format!("{}UI/", self.uiPrefix)
+        } else {
+            String::new()
+        };
+        let antialias = if self.stageUI != "normal" {
+            !self.isPixelStage
+        } else {
+            self.ClientPrefs.data.antialiasing
+        };
+        let is_pixel_stage = self.isPixelStage;
+        let mut names = self
+            .ratingsData
+            .iter()
+            .map(|rating| rating.image.clone())
+            .collect::<Vec<_>>();
+        names.push("combo".to_string());
+        names.extend((0..=9).map(|digit| format!("num{digit}")));
+        for name in names {
+            let _ = self
+                .popup_texture(&name, &ui_folder, is_pixel_stage, antialias)
+                .await;
+        }
+    }
+
+    async fn popup_texture(
+        &mut self,
+        name: &str,
+        ui_folder: &str,
+        is_pixel_stage: bool,
+        antialias: bool,
+    ) -> Option<Texture2D> {
+        if let Some(cached) = self.popupTextures.get(name) {
+            return cached.clone();
+        }
+        let ui_postfix = self.uiPostfix.clone();
+        let texture =
+            HudPopup::load_texture(name, ui_folder, &ui_postfix, is_pixel_stage, antialias).await;
+        self.popupTextures.insert(name.to_string(), texture.clone());
+        texture
+    }
+
     pub async fn popUpScore(&mut self, strumTime: f32, ratingDisabled: bool) {
+        self.pop_up_score(strumTime, ratingDisabled, false).await;
+    }
+
+    /// `defer_rating` lets Botplay judge a whole frame's notes before doing
+    /// one rating recalculation instead of one per note.
+    async fn pop_up_score(&mut self, strumTime: f32, ratingDisabled: bool, defer_rating: bool) {
         let playbackRate = self.playbackRate.max(0.001);
         let noteDiff = (strumTime - self.songPosition - self.ClientPrefs.data.noteOffset
             + self.ClientPrefs.data.ratingOffset)
@@ -8556,7 +8654,9 @@ impl PlayState {
             if !ratingDisabled {
                 self.songHits += 1;
                 self.totalPlayed += 1;
-                self.RecalculateRating(false);
+                if !defer_rating {
+                    self.RecalculateRating(false);
+                }
             }
         }
 
@@ -8570,6 +8670,7 @@ impl PlayState {
         } else {
             self.ClientPrefs.data.antialiasing
         };
+        let is_pixel_stage = self.isPixelStage;
 
         if !self.ClientPrefs.data.comboStacking {
             self.comboGroup.clear();
@@ -8581,19 +8682,15 @@ impl PlayState {
         let daPixelZoom = 6.0;
 
         // Rating sprite: same placement, scale, acceleration and fade delay as popUpScore().
-        let mut rating = HudPopup::from_asset(
-            &daRating.image,
-            &uiFolder,
-            &self.uiPostfix,
-            self.isPixelStage,
-            antialias,
-        )
-        .await;
+        let mut rating = self
+            .popup_texture(&daRating.image, &uiFolder, is_pixel_stage, antialias)
+            .await
+            .map(|texture| HudPopup::from_texture(&daRating.image, texture));
 
         if let Some(rating) = rating.as_mut() {
             rating.x = placement - 40.0 + comboOffset[0] as f32;
             rating.y = center_y - rating.texture.height() * 0.5 - 60.0 - comboOffset[1] as f32;
-            rating.scale = if self.isPixelStage {
+            rating.scale = if is_pixel_stage {
                 daPixelZoom * 0.85
             } else {
                 0.7
@@ -8607,19 +8704,15 @@ impl PlayState {
         }
 
         // comboSpr is created for every judgement but added to comboGroup only when enabled.
-        let mut comboSpr = HudPopup::from_asset(
-            "combo",
-            &uiFolder,
-            &self.uiPostfix,
-            self.isPixelStage,
-            antialias,
-        )
-        .await;
+        let mut comboSpr = self
+            .popup_texture("combo", &uiFolder, is_pixel_stage, antialias)
+            .await
+            .map(|texture| HudPopup::from_texture("combo", texture));
 
         if let Some(comboSpr) = comboSpr.as_mut() {
             comboSpr.x = placement + comboOffset[0] as f32;
             comboSpr.y = center_y - comboSpr.texture.height() * 0.5 + 60.0 - comboOffset[1] as f32;
-            comboSpr.scale = if self.isPixelStage {
+            comboSpr.scale = if is_pixel_stage {
                 daPixelZoom * 0.85
             } else {
                 0.7
@@ -8642,22 +8735,19 @@ impl PlayState {
         let mut xThing = 0.0f32;
 
         for digit in separatedScore.chars() {
-            let Some(mut numScore) = HudPopup::from_asset(
-                &format!("num{}", digit),
-                &uiFolder,
-                &self.uiPostfix,
-                self.isPixelStage,
-                antialias,
-            )
-            .await
+            let name = format!("num{}", digit);
+            let Some(texture) = self
+                .popup_texture(&name, &uiFolder, is_pixel_stage, antialias)
+                .await
             else {
                 daLoop += 1;
                 continue;
             };
+            let mut numScore = HudPopup::from_texture(&name, texture);
 
             numScore.x = placement + (43.0 * daLoop as f32) - 90.0 + comboOffset[2] as f32;
             numScore.y = center_y - numScore.texture.height() * 0.5 + 80.0 - comboOffset[3] as f32;
-            numScore.scale = if self.isPixelStage { daPixelZoom } else { 0.5 };
+            numScore.scale = if is_pixel_stage { daPixelZoom } else { 0.5 };
             numScore.acceleration.y =
                 macroquad::rand::gen_range(200.0, 301.0) * playbackRate * playbackRate;
             numScore.velocity.y = -macroquad::rand::gen_range(140.0, 161.0) * playbackRate;
@@ -8684,7 +8774,9 @@ impl PlayState {
             self.comboGroup.push(comboSpr);
         }
 
-        self.updateScoreText();
+        if !defer_rating {
+            self.updateScoreText();
+        }
     }
 
     pub fn resizeHud(&mut self) {
@@ -9111,6 +9203,8 @@ impl PlayState {
             String::new()
         };
         self.isPixelStage = stage_ui == "pixel" || stage_ui.ends_with("-pixel");
+        // The HUD asset folder changed; drop cached judgement popups.
+        self.popupTextures.clear();
 
         self.healthBar
             .changeImage("healthBar", &self.uiPrefix, &self.uiPostfix)

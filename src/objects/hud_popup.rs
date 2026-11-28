@@ -20,33 +20,34 @@ pub struct HudPopup {
 }
 
 impl HudPopup {
-    pub async fn from_asset(
+    /// Resolves, loads and filters a HUD texture once. Callers can cache it.
+    pub async fn load_texture(
         name: &str,
         uiFolder: &str,
         uiPostfix: &str,
         isPixelStage: bool,
         antialiasing: bool,
-    ) -> Option<Self> {
+    ) -> Option<Texture2D> {
         let candidates = [
             format!("assets/images/{}{}{}.png", uiFolder, name, uiPostfix),
             format!("assets/images/{}{}.png", name, uiPostfix),
             format!("assets/images/{}.png", name),
         ];
-        let mut loaded = None;
         for path in candidates {
             if let Ok(texture) = mod_support::load_texture(&path).await {
-                loaded = Some(texture);
-                break;
+                texture.set_filter(if isPixelStage || !antialiasing {
+                    FilterMode::Nearest
+                } else {
+                    FilterMode::Linear
+                });
+                return Some(texture);
             }
         }
-        let texture = loaded?;
-        texture.set_filter(if isPixelStage || !antialiasing {
-            FilterMode::Nearest
-        } else {
-            FilterMode::Linear
-        });
+        None
+    }
 
-        Some(Self {
+    pub fn from_texture(name: &str, texture: Texture2D) -> Self {
+        Self {
             name: name.to_string(),
             texture,
             x: 0.0,
@@ -59,7 +60,19 @@ impl HudPopup {
             fadeDuration: 0.2,
             fadeElapsed: 0.0,
             visible: true,
-        })
+        }
+    }
+
+    pub async fn from_asset(
+        name: &str,
+        uiFolder: &str,
+        uiPostfix: &str,
+        isPixelStage: bool,
+        antialiasing: bool,
+    ) -> Option<Self> {
+        let texture =
+            Self::load_texture(name, uiFolder, uiPostfix, isPixelStage, antialiasing).await?;
+        Some(Self::from_texture(name, texture))
     }
 
     pub fn width(&self) -> f32 {
