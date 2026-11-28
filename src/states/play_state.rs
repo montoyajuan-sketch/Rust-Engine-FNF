@@ -6183,6 +6183,16 @@ impl PlayState {
     }
 
     fn spawn_note_splash_with_style(&mut self, lane: usize, player: usize, electric: bool) {
+        let lane = lane.min(3);
+        let player = player.min(1);
+        if is_hidden_opponent_effect(
+            self.onlineMultiplayer,
+            self.ClientPrefs.data.opponentStrums,
+            self.ClientPrefs.data.opponentplay,
+            player,
+        ) {
+            return;
+        }
         let assets_available = if electric {
             self.noteSplashElectricTexture.is_some() && self.noteSplashElectricAtlas.is_some()
         } else {
@@ -6202,27 +6212,42 @@ impl PlayState {
             &self.ClientPrefs.data.splashSkin,
         );
         splash.set_electric(electric);
+        let limit = self.ClientPrefs.data.splashLimit;
+        trim_receptor_effects(&mut self.noteSplashes, limit, |splash| {
+            splash.player == player && splash.lane == lane
+        });
         self.noteSplashes.push(splash);
     }
 
     fn spawn_note_hold_cover(&mut self, lane: usize, player: usize, strum_time: f32) {
+        let lane = lane.min(3);
+        let player = player.min(1);
+        if is_hidden_opponent_effect(
+            self.onlineMultiplayer,
+            self.ClientPrefs.data.opponentStrums,
+            self.ClientPrefs.data.opponentplay,
+            player,
+        ) {
+            return;
+        }
         if self.noteHoldCoverAssets.is_none() {
             return;
         }
         // Prevent duplicate covers if a chart note is processed twice.
         let already_active = self.noteHoldCovers.iter().any(|cover| {
             cover.player == player
-                && cover.lane == lane.min(3)
+                && cover.lane == lane
                 && (cover.strum_time - strum_time).abs() < 0.01
                 && !cover.is_finished()
         });
         if !already_active {
-            self.noteHoldCovers.push(NoteHoldCover::new(
-                lane,
-                player,
-                strum_time,
-                self.isPixelStage,
-            ));
+            let limit = self.ClientPrefs.data.sustainSplashLimit;
+            let is_pixel = self.isPixelStage;
+            trim_receptor_effects(&mut self.noteHoldCovers, limit, |cover| {
+                cover.player == player && cover.lane == lane
+            });
+            self.noteHoldCovers
+                .push(NoteHoldCover::new(lane, player, strum_time, is_pixel));
         }
     }
 
@@ -8119,6 +8144,11 @@ impl PlayState {
         } else {
             50.0
         };
+        let middle_scroll = self.ClientPrefs.data.middleScroll;
+        let opponent_strums = self.ClientPrefs.data.opponentStrums;
+        let opponent_play = self.ClientPrefs.data.opponentplay;
+        let automatic_side = automatic_strum_side(opponent_play);
+        let online_multiplayer = self.onlineMultiplayer;
 
         // Psych draws receptors first. Their static frame stays neutral;
         // only pressed/confirm frames use the baked lane palette.
@@ -8152,6 +8182,17 @@ impl PlayState {
         );
         for note in &self.notes[visible_notes] {
             if note.missed {
+                continue;
+            }
+            let note_side = psych_note_strum_side(note.mustPress, opponent_play);
+            let side_alpha = opponent_side_alpha(
+                middle_scroll,
+                opponent_strums,
+                online_multiplayer,
+                note_side,
+                automatic_side,
+            );
+            if side_alpha <= 0.0 {
                 continue;
             }
             let margin = if note.sustainLength > 0.0 {
@@ -8213,6 +8254,7 @@ impl PlayState {
                     self.stepCrochet,
                     songPosition,
                     strumY,
+                    side_alpha,
                 );
             }
         }
@@ -8221,6 +8263,16 @@ impl PlayState {
         // heads/trails, but below note splashes (zIndex 50).
         if let Some(assets) = self.noteHoldCoverAssets.as_ref() {
             for cover in &self.noteHoldCovers {
+                let side_alpha = opponent_side_alpha(
+                    middle_scroll,
+                    opponent_strums,
+                    online_multiplayer,
+                    cover.player,
+                    automatic_side,
+                );
+                if side_alpha <= 0.0 {
+                    continue;
+                }
                 if let Some(strum) = self
                     .strumLineNotes
                     .iter()
@@ -8247,6 +8299,16 @@ impl PlayState {
             let (Some(texture), Some(splash_atlas)) = (texture, splash_atlas) else {
                 continue;
             };
+            let side_alpha = opponent_side_alpha(
+                middle_scroll,
+                opponent_strums,
+                online_multiplayer,
+                splash.player,
+                automatic_side,
+            );
+            if side_alpha <= 0.0 {
+                continue;
+            }
             if let Some(strum) = self
                 .strumLineNotes
                 .iter()
@@ -8270,6 +8332,7 @@ impl PlayState {
                     splash_atlas,
                     strum.x,
                     strum.y,
+                    side_alpha,
                 );
             }
         }
@@ -9071,6 +9134,62 @@ impl PlayState {
     }
 }
 
+fn automatic_strum_side(opponent_play: bool) -> usize {
+    if opponent_play { 1 } else { 0 }
+}
+
+/// Psych keeps the automatic side at 0.35 alpha when middlescroll is active.
+/// Online layouts keep their existing full opacity.
+fn opponent_side_alpha(
+    middle_scroll: bool,
+    opponent_strums: bool,
+    online_multiplayer: bool,
+    side: usize,
+    automatic_side: usize,
+) -> f32 {
+    if online_multiplayer || side != automatic_side {
+        return 1.0;
+    }
+    if !opponent_strums {
+        0.0
+    } else if middle_scroll {
+        0.35
+    } else {
+        1.0
+    }
+}
+
+fn is_hidden_opponent_effect(
+    online_multiplayer: bool,
+    opponent_strums: bool,
+    opponent_play: bool,
+    side: usize,
+) -> bool {
+    !online_multiplayer && !opponent_strums && side.min(1) == automatic_strum_side(opponent_play)
+}
+
+/// Enforce a per-receptor FIFO limit. `limit <= 0` means unlimited.
+fn trim_receptor_effects<T, F>(effects: &mut Vec<T>, limit: i32, mut matches_receptor: F)
+where
+    F: FnMut(&T) -> bool,
+{
+    if limit <= 0 {
+        return;
+    }
+    let limit = limit as usize;
+    while effects
+        .iter()
+        .filter(|effect| matches_receptor(*effect))
+        .count()
+        >= limit
+    {
+        let Some(index) = effects.iter().position(|effect| matches_receptor(effect)) else {
+            break;
+        };
+        effects.remove(index);
+    }
+}
+
 fn online_is_local_note(must_press: bool, online_multiplayer: bool, role_opponent: bool) -> bool {
     if online_multiplayer {
         must_press != role_opponent
@@ -9281,14 +9400,15 @@ fn formatTime(seconds: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        active_note_start, equipped_skin_character_name, lua_font_asset_path, note_time_prefix_len,
-        online_is_local_note, online_note_strum_side, parse_event_bool, parse_event_number,
+        active_note_start, automatic_strum_side, equipped_skin_character_name,
+        is_hidden_opponent_effect, lua_font_asset_path, note_time_prefix_len, online_is_local_note,
+        online_note_strum_side, opponent_side_alpha, parse_event_bool, parse_event_number,
         parse_screen_shake_pair, parse_strum_tween_target, psych_botplay_note_ready,
         psych_health_after_hit, psych_health_after_miss, psych_health_icon_beat_rotation,
         psych_health_icon_frames, psych_note_strum_side, psych_scroll_speed,
         psych_step_at_position, ratingNameForPercent, resolve_lua_tween_target,
         set_bar_background_script_property, set_bar_script_property, translate_psych_shader_source,
-        visible_note_range,
+        trim_receptor_effects, visible_note_range,
     };
     use crate::backend::BpmChange;
     use crate::backend::song::ChartNote;
@@ -9676,6 +9796,43 @@ mod tests {
         assert_eq!(psych_note_strum_side(false, false), 0);
         assert_eq!(psych_note_strum_side(true, true), 0);
         assert_eq!(psych_note_strum_side(false, true), 1);
+    }
+
+    #[test]
+    fn middlescroll_dimms_only_the_automatic_receptor_side() {
+        assert_eq!(automatic_strum_side(false), 0);
+        assert_eq!(automatic_strum_side(true), 1);
+        assert!((opponent_side_alpha(true, true, false, 0, 0) - 0.35).abs() < 0.0001);
+        assert_eq!(opponent_side_alpha(true, true, false, 1, 0), 1.0);
+        assert_eq!(opponent_side_alpha(false, true, false, 0, 0), 1.0);
+        assert_eq!(opponent_side_alpha(true, false, false, 0, 0), 0.0);
+        assert!((opponent_side_alpha(true, true, false, 1, 1) - 0.35).abs() < 0.0001);
+        // Online keeps its previous full-opacity layout.
+        assert_eq!(opponent_side_alpha(true, true, true, 0, 0), 1.0);
+    }
+
+    #[test]
+    fn hidden_opponent_effects_are_not_created_for_the_automatic_side() {
+        assert!(is_hidden_opponent_effect(false, false, false, 0));
+        assert!(!is_hidden_opponent_effect(false, false, false, 1));
+        assert!(!is_hidden_opponent_effect(false, true, false, 0));
+        assert!(!is_hidden_opponent_effect(true, false, false, 0));
+        assert!(is_hidden_opponent_effect(false, false, true, 1));
+        assert!(!is_hidden_opponent_effect(false, false, true, 0));
+    }
+
+    #[test]
+    fn effect_limits_are_per_receptor_and_remove_the_oldest() {
+        let mut effects = vec![(0usize, 0usize, 1u8), (1, 0, 2), (0, 0, 3)];
+        trim_receptor_effects(&mut effects, 2, |effect| effect.0 == 0 && effect.1 == 0);
+        assert_eq!(effects, vec![(1, 0, 2), (0, 0, 3)]);
+
+        trim_receptor_effects(&mut effects, 1, |effect| effect.0 == 0 && effect.1 == 0);
+        assert_eq!(effects, vec![(1, 0, 2)]);
+
+        let mut unlimited = vec![(0usize, 0usize, 1u8), (0, 0, 2), (0, 0, 3)];
+        trim_receptor_effects(&mut unlimited, 0, |effect| effect.0 == 0 && effect.1 == 0);
+        assert_eq!(unlimited.len(), 3);
     }
 
     #[test]

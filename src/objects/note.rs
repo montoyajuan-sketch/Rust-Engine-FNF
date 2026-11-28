@@ -382,12 +382,14 @@ impl Note {
         stepCrochet: f32,
         songPosition: f32,
         strumY: f32,
+        sideAlpha: f32,
     ) {
         let alpha = (if self.tooLate {
             self.alpha.min(0.3)
         } else {
             self.alpha
-        }) * self.multAlpha.clamp(0.0, 1.0);
+        }) * self.multAlpha.clamp(0.0, 1.0)
+            * sideAlpha.clamp(0.0, 1.0);
         if alpha <= 0.0 {
             return;
         }

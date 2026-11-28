@@ -78,8 +78,16 @@ impl NoteSplash {
         frame_count == 0 || self.elapsed >= frame_count as f32 / SPLASH_FPS
     }
 
-    pub fn draw(&self, texture: &Texture2D, atlas: &NoteAtlas, receptor_x: f32, receptor_y: f32) {
-        if self.alpha <= 0.0 {
+    pub fn draw(
+        &self,
+        texture: &Texture2D,
+        atlas: &NoteAtlas,
+        receptor_x: f32,
+        receptor_y: f32,
+        sideAlpha: f32,
+    ) {
+        let alpha = self.alpha * sideAlpha.clamp(0.0, 1.0);
+        if alpha <= 0.0 {
             return;
         }
 
@@ -99,13 +107,7 @@ impl NoteSplash {
         let logical_x = sprite_x - (10.0 + offset_x);
         let logical_y = sprite_y - (10.0 + offset_y);
 
-        draw_splash_frame(
-            texture,
-            frames[frame_index],
-            logical_x,
-            logical_y,
-            self.alpha,
-        );
+        draw_splash_frame(texture, frames[frame_index], logical_x, logical_y, alpha);
     }
 }
 

@@ -61,6 +61,11 @@ pub struct ClientPrefsData {
     pub noteSkin: String,
     pub splashSkin: String,
     pub splashAlpha: f32,
+    /// Maximum simultaneous Note Splashes per receptor. 0 disables the limit.
+    pub splashLimit: i32,
+    /// Maximum simultaneous sustain splashes (hold covers) per receptor.
+    /// 0 disables the limit.
+    pub sustainSplashLimit: i32,
     /// Disables RGBPalette recoloring for notes and note splashes.
     pub disableNoteRGB: bool,
     pub ghostTapping: bool,
@@ -161,6 +166,8 @@ impl Default for ClientPrefsData {
             noteSkin: "Default".to_string(),
             splashSkin: "Psych".to_string(),
             splashAlpha: 0.6,
+            splashLimit: 15,
+            sustainSplashLimit: 15,
             disableNoteRGB: false,
             ghostTapping: true,
             noReset: false,
@@ -294,6 +301,8 @@ mod tests {
         assert_eq!(restored.keyboardBinds["note_left"], ["A", "LEFT"]);
         assert_eq!(restored.gamepadBinds["accept"], ["A", "START"]);
         assert_eq!(restored.masterVolume, 1.0);
+        assert_eq!(restored.splashLimit, 15);
+        assert_eq!(restored.sustainSplashLimit, 15);
     }
 
     #[test]
@@ -311,6 +320,8 @@ mod tests {
         assert_eq!(prefs.noteSkin, "Default");
         assert_eq!(prefs.splashSkin, "Psych");
         assert_eq!(prefs.splashAlpha, 0.6);
+        assert_eq!(prefs.splashLimit, 15);
+        assert_eq!(prefs.sustainSplashLimit, 15);
         assert_eq!(prefs.framerate, 60);
         assert_eq!(prefs.pauseMusic, "Tea Time");
     }
@@ -323,6 +334,8 @@ mod tests {
         prefs.framerate = 144;
         prefs.unlimitedFPS = true;
         prefs.splashSkin = "Diamond".to_string();
+        prefs.splashLimit = 7;
+        prefs.sustainSplashLimit = 9;
         prefs.ratingOffset = -12.0;
         prefs.scrolltype = "constant".to_string();
         prefs.scrollspeed = 2.5;
@@ -340,6 +353,8 @@ mod tests {
         assert_eq!(restored.framerate, 144);
         assert!(restored.unlimitedFPS);
         assert_eq!(restored.splashSkin, "Diamond");
+        assert_eq!(restored.splashLimit, 7);
+        assert_eq!(restored.sustainSplashLimit, 9);
         assert_eq!(restored.ratingOffset, -12.0);
         assert_eq!(restored.scrolltype, "constant");
         assert_eq!(restored.scrollspeed, 2.5);

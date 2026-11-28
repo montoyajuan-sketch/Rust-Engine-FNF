@@ -310,6 +310,8 @@ enum IntKey {
     MobileControlsMode,
     RatingOffset,
     NoteOffset,
+    SplashLimit,
+    SustainSplashLimit,
     ComboOffset(usize),
 }
 
@@ -843,6 +845,24 @@ impl OptionsMenu {
                     "Disable Note RGB",
                     "Disables RGB recoloring for notes and note splashes. Sustain holds keep their original colors.",
                     BoolKey::DisableNoteRGB,
+                ));
+                rows.push(SettingRow::int(
+                    "Splash Limit",
+                    "Maximum Note Splashes per receptor. 0 disables the limit; when full, the oldest splash is removed.",
+                    IntKey::SplashLimit,
+                    0,
+                    50,
+                    1,
+                    "",
+                ));
+                rows.push(SettingRow::int(
+                    "Sustain Splash Limit",
+                    "Maximum sustain splashes (hold covers) per receptor. 0 disables the limit; when full, the oldest is removed.",
+                    IntKey::SustainSplashLimit,
+                    0,
+                    50,
+                    1,
+                    "",
                 ));
                 rows.push(SettingRow::toggle(
                     "Hide HUD",
@@ -1397,6 +1417,8 @@ impl OptionsMenu {
             IntKey::MobileControlsMode => self.data.mobileControlsMode as i32,
             IntKey::RatingOffset => self.data.ratingOffset.round() as i32,
             IntKey::NoteOffset => self.data.noteOffset.round() as i32,
+            IntKey::SplashLimit => self.data.splashLimit,
+            IntKey::SustainSplashLimit => self.data.sustainSplashLimit,
             IntKey::ComboOffset(index) => self.data.comboOffset.get(index).copied().unwrap_or(0),
         }
     }
@@ -1408,6 +1430,8 @@ impl OptionsMenu {
             IntKey::MobileControlsMode => self.data.mobileControlsMode = value.clamp(0, 5) as u8,
             IntKey::RatingOffset => self.data.ratingOffset = value as f32,
             IntKey::NoteOffset => self.data.noteOffset = value as f32,
+            IntKey::SplashLimit => self.data.splashLimit = value.clamp(0, 50),
+            IntKey::SustainSplashLimit => self.data.sustainSplashLimit = value.clamp(0, 50),
             IntKey::ComboOffset(index) => {
                 if let Some(offset) = self.data.comboOffset.get_mut(index) {
                     *offset = value;
@@ -1541,11 +1565,16 @@ impl OptionsMenu {
             }
             SettingValue::Choice { key, choices } => {
                 let current = self.read_string(*key);
-                choices
+                let selected = choices
                     .iter()
                     .find(|choice| choice.eq_ignore_ascii_case(&current))
                     .cloned()
-                    .unwrap_or(current)
+                    .unwrap_or(current);
+                if matches!(*key, StringKey::NoteSkin) {
+                    note_skin_display_name(&selected)
+                } else {
+                    selected
+                }
             }
             SettingValue::Action(_) => "OPEN".to_string(),
         }
@@ -1753,6 +1782,8 @@ impl OptionsMenu {
             IntKey::MobileControlsMode => data.mobileControlsMode as i32,
             IntKey::RatingOffset => data.ratingOffset.round() as i32,
             IntKey::NoteOffset => data.noteOffset.round() as i32,
+            IntKey::SplashLimit => data.splashLimit,
+            IntKey::SustainSplashLimit => data.sustainSplashLimit,
             IntKey::ComboOffset(index) => data.comboOffset.get(index).copied().unwrap_or(0),
         }
     }
@@ -3540,6 +3571,22 @@ fn psych_number(value: f32, decimals: usize) -> String {
     }
 }
 
+/// Options shows friendly skin names while the stored value keeps the real
+/// asset stem. `NOTE_assets-chip` is displayed as `Chip`.
+fn note_skin_display_name(name: &str) -> String {
+    const PREFIX: &str = "NOTE_assets-";
+    let stripped = name
+        .get(..PREFIX.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+        .map(|_| &name[PREFIX.len()..])
+        .unwrap_or(name);
+    let mut chars = stripped.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => name.to_string(),
+    }
+}
+
 fn discover_note_skins() -> Vec<String> {
     let mut skins = vec!["Default".to_string()];
     for directory in mod_support::asset_search_directories("assets/images/noteSkins") {
@@ -3579,8 +3626,8 @@ fn discover_splash_skins() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckboxVisual, discover_note_skins, discover_splash_skins, hsv_to_rgb, rgb_hex,
-        rgb_to_hsv, stepped_float_value,
+        CheckboxVisual, discover_note_skins, discover_splash_skins, hsv_to_rgb,
+        note_skin_display_name, rgb_hex, rgb_to_hsv, stepped_float_value,
     };
     use crate::objects::note_atlas::NoteAtlas;
 
@@ -3686,6 +3733,14 @@ mod tests {
     fn visual_skin_lists_always_include_default_psych_entries() {
         assert!(discover_note_skins().iter().any(|skin| skin == "Default"));
         assert!(discover_splash_skins().iter().any(|skin| skin == "Psych"));
+    }
+
+    #[test]
+    fn note_skin_labels_hide_the_asset_prefix_and_capitalize_the_name() {
+        assert_eq!(note_skin_display_name("NOTE_assets-chip"), "Chip");
+        assert_eq!(note_skin_display_name("note_assets-MySkin"), "MySkin");
+        assert_eq!(note_skin_display_name("Default"), "Default");
+        assert_eq!(note_skin_display_name("NOTE_assets-"), "NOTE_assets-");
     }
 
     #[test]
