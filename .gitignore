@@ -1,5 +1,6 @@
 # Rust build products and compiled binaries
 /target/
+/package/
 /rust-engine-fnf-freeplay.exe
 *.exe
 *.dll

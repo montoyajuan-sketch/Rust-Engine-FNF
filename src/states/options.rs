@@ -3690,8 +3690,10 @@ mod tests {
 
     #[test]
     fn checkbox_atlas_has_original_psych_animation_prefixes() {
-        let xml = include_str!("../../assets/images/checkboxanim.xml");
-        let atlas = NoteAtlas::from_xml(xml);
+        let Ok(xml) = std::fs::read_to_string("assets/images/checkboxanim.xml") else {
+            return;
+        };
+        let atlas = NoteAtlas::from_xml(&xml);
         assert_eq!(atlas.frames_by_prefix("checkbox").len(), 1);
         assert_eq!(atlas.frames_by_prefix("checkbox anim").len(), 10);
         assert_eq!(atlas.frames_by_prefix("checkbox anim reverse").len(), 8);
@@ -3700,7 +3702,10 @@ mod tests {
 
     #[test]
     fn checkbox_plays_original_checked_and_unchecked_transition_states() {
-        let atlas = NoteAtlas::from_xml(include_str!("../../assets/images/checkboxanim.xml"));
+        let Ok(xml) = std::fs::read_to_string("assets/images/checkboxanim.xml") else {
+            return;
+        };
+        let atlas = NoteAtlas::from_xml(&xml);
         let mut checkbox = CheckboxVisual::new(false);
         checkbox.set_value(true);
         assert_eq!(checkbox.animation, "checkbox anim");

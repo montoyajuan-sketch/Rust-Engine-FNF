@@ -168,6 +168,11 @@ impl NoteAtlas {
     pub fn len(&self) -> usize {
         self.frames.len()
     }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
 }
 
 fn sort_frames(frames: &mut [AtlasFrame]) {
@@ -246,22 +251,29 @@ fn trailing_number(name: &str) -> u32 {
     digits.parse().unwrap_or(0)
 }
 
-/// Embedded copy of the stock Psych atlas metadata. The image itself remains
-/// loaded as a regular texture, while this XML supplies every frame rectangle.
-pub const DEFAULT_NOTE_ATLAS_XML: &str =
-    include_str!("../../assets/images/noteSkins/NOTE_assets.xml");
-
+/// Loads the stock Psych atlas metadata from the local assets folder. The image
+/// itself remains a regular texture, while this XML supplies every frame
+/// rectangle. Assets are intentionally not bundled in the source repository.
 pub fn default_note_atlas() -> NoteAtlas {
-    NoteAtlas::from_xml(DEFAULT_NOTE_ATLAS_XML)
+    let xml =
+        std::fs::read_to_string("assets/images/noteSkins/NOTE_assets.xml").unwrap_or_default();
+    NoteAtlas::from_xml(&xml)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_NOTE_ATLAS_XML, NoteAtlas};
+    use super::NoteAtlas;
+
+    fn stock_atlas() -> Option<NoteAtlas> {
+        let xml = std::fs::read_to_string("assets/images/noteSkins/NOTE_assets.xml").ok()?;
+        Some(NoteAtlas::from_xml(&xml))
+    }
 
     #[test]
     fn stock_atlas_parses_every_subtexture_and_trimmed_frame() {
-        let atlas = NoteAtlas::from_xml(DEFAULT_NOTE_ATLAS_XML);
+        let Some(atlas) = stock_atlas() else {
+            return;
+        };
 
         assert!(atlas.len() >= 40);
         let confirm = atlas.frame("left confirm", 0).unwrap();
@@ -288,7 +300,9 @@ mod tests {
 
     #[test]
     fn every_lane_has_a_head_and_both_sustain_sprites() {
-        let atlas = NoteAtlas::from_xml(DEFAULT_NOTE_ATLAS_XML);
+        let Some(atlas) = stock_atlas() else {
+            return;
+        };
         for color in ["purple", "blue", "green", "red"] {
             assert_eq!(atlas.frames_by_prefix(color).len(), 1, "{color} head");
             assert_eq!(
@@ -306,7 +320,9 @@ mod tests {
 
     #[test]
     fn all_receptor_animations_keep_their_xml_frames_in_order() {
-        let atlas = NoteAtlas::from_xml(DEFAULT_NOTE_ATLAS_XML);
+        let Some(atlas) = stock_atlas() else {
+            return;
+        };
         for direction in ["left", "down", "up", "right"] {
             assert_eq!(
                 atlas

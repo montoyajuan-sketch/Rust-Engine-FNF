@@ -951,18 +951,23 @@ mod tests {
     };
     use crate::objects::note_atlas::NoteAtlas;
 
+    fn load_atlas(path: &str) -> Option<NoteAtlas> {
+        let xml = std::fs::read_to_string(path).ok()?;
+        Some(NoteAtlas::from_xml(&xml))
+    }
+
     #[test]
     fn title_and_main_menu_sparrow_atlases_contain_required_animations() {
-        let logo = NoteAtlas::from_xml(include_str!("../../assets/images/logoBumpin.xml"));
-        let gf = NoteAtlas::from_xml(include_str!("../../assets/images/gfDanceTitle.xml"));
-        let enter = NoteAtlas::from_xml(include_str!("../../assets/images/titleEnter.xml"));
-        let freeplay = NoteAtlas::from_xml(include_str!(
-            "../../assets/images/mainmenu/menu_freeplay.xml"
-        ));
-        let options = NoteAtlas::from_xml(include_str!(
-            "../../assets/images/mainmenu/menu_options.xml"
-        ));
-        let mods = NoteAtlas::from_xml(include_str!("../../assets/images/mainmenu/menu_mods.xml"));
+        let (Some(logo), Some(gf), Some(enter), Some(freeplay), Some(options), Some(mods)) = (
+            load_atlas("assets/images/logoBumpin.xml"),
+            load_atlas("assets/images/gfDanceTitle.xml"),
+            load_atlas("assets/images/titleEnter.xml"),
+            load_atlas("assets/images/mainmenu/menu_freeplay.xml"),
+            load_atlas("assets/images/mainmenu/menu_options.xml"),
+            load_atlas("assets/images/mainmenu/menu_mods.xml"),
+        ) else {
+            return;
+        };
 
         assert!(!logo.frames_by_prefix("logo bumpin").is_empty());
         assert_eq!(gf.frames_by_prefix("gfDance").len(), 30);

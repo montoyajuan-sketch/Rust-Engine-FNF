@@ -15,6 +15,8 @@ CONTENIDO
 REQUISITOS
 No necesitas instalar Rust ni Cargo.
 Windows y los controladores graficos del equipo son requisitos del sistema.
+Si descargaste el paquete desde GitHub Actions, no incluye assets/ ni mods/:
+copia tu carpeta assets/ autorizada junto al EXE antes de jugar.
 
 El modo Online requiere Node.js LTS, npm y Cloudflare Tunnel (cloudflared).
 Para instalar las dependencias, abre una terminal en online-runtime y ejecuta:

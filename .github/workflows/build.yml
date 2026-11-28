@@ -1,0 +1,204 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mobile_preview:
+        description: "Compilar tambien la variante con controles moviles"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  APP_VERSION: 0.7.0h
+  RUSTFLAGS: -C target-feature=+crt-static
+
+jobs:
+  checks:
+    name: Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: online-runtime/package-lock.json
+
+      - name: Install online runtime dependencies
+        working-directory: online-runtime
+        run: npm ci
+
+      - name: Check JavaScript syntax
+        working-directory: online-runtime
+        run: npm run check
+
+  runtime-tests:
+    name: Online runtime tests
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: online-runtime/package-lock.json
+
+      - name: Install online runtime dependencies
+        working-directory: online-runtime
+        run: npm ci
+
+      - name: Port conflict fallback
+        working-directory: online-runtime
+        run: npm run test:port-conflict
+
+      - name: Ready barrier
+        working-directory: online-runtime
+        run: npm run test:ready-barrier
+
+      - name: Mod transfer and consent
+        working-directory: online-runtime
+        run: npm run test:mod-transfer
+
+      - name: Mod selection barrier
+        working-directory: online-runtime
+        run: npm run test:mod-selection-barrier
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release-static
+          env-vars: RUSTFLAGS
+
+      - name: Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: online-runtime/package-lock.json
+
+      - name: Select build variant
+        id: variant
+        shell: pwsh
+        run: |
+          $mobile = "${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.mobile_preview }}" -eq "true"
+          if ($mobile) {
+            "features=--features mobile-controls" >> $env:GITHUB_OUTPUT
+            "suffix=PC MobilePreview" >> $env:GITHUB_OUTPUT
+            "slug=pc-mobile-preview" >> $env:GITHUB_OUTPUT
+          } else {
+            "features=--no-default-features" >> $env:GITHUB_OUTPUT
+            "suffix=PC" >> $env:GITHUB_OUTPUT
+            "slug=pc" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Build release
+        shell: pwsh
+        run: cargo build --release --locked ${{ steps.variant.outputs.features }}
+
+      - name: Stage portable package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:APP_VERSION
+          $suffix = "${{ steps.variant.outputs.suffix }}"
+          $packageRoot = Join-Path $env:GITHUB_WORKSPACE "package"
+          $out = Join-Path $packageRoot "Rust Engine FNF $version - $suffix"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          Copy-Item "target\release\rust-engine-fnf.exe" (Join-Path $out "Rust Engine FNF.exe")
+          Copy-Item "Jugar.bat" $out
+          Copy-Item "LEEME-portable.txt" (Join-Path $out "LEEME.txt")
+
+          $runtime = Join-Path $out "online-runtime"
+          New-Item -ItemType Directory -Force -Path $runtime | Out-Null
+          robocopy "online-runtime" $runtime /E /XD "node_modules" "save" /XF "node.exe" "cloudflared.exe" "cloudflared.yml" "*.log" | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
+
+          Copy-Item "online-runtime\cloudflared.example.yml" (Join-Path $runtime "cloudflared.yml")
+
+          $npmLog = Join-Path $packageRoot "npm-ci.log"
+          $previousErrorAction = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          Push-Location $runtime
+          try {
+            npm ci --omit=dev 2>&1 | Tee-Object -FilePath $npmLog | Select-Object -Last 20
+            $npmExit = $LASTEXITCODE
+          } finally {
+            Pop-Location
+            $ErrorActionPreference = $previousErrorAction
+          }
+          if ($npmExit -ne 0) { throw "npm ci failed with exit code $npmExit" }
+
+          @"
+          Rust Engine FNF $version - compilado automaticamente por GitHub Actions.
+
+          Este paquete incluye el EXE y el runtime Online, pero NO incluye assets/ ni mods/.
+          El repositorio no distribuye recursos del juego ni contenido de mods por derechos de autor.
+          Copia tu carpeta assets/ autorizada junto al EXE antes de jugar.
+
+          El modo Online requiere Node.js LTS. Las dependencias npm ya estan incluidas.
+          Configura tu propio tunel copiando online-runtime/cloudflared.example.yml
+          a online-runtime/cloudflared.yml. No publiques credenciales.
+          "@ | Set-Content (Join-Path $out "LEEME-COMPILADO.txt") -Encoding UTF8
+
+          $zip = Join-Path $packageRoot "Rust-Engine-FNF-$version-${{ steps.variant.outputs.slug }}-windows-x64.zip"
+          Compress-Archive -Path (Join-Path $out "*") -DestinationPath $zip -CompressionLevel Optimal
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rust-Engine-FNF-${{ env.APP_VERSION }}-${{ steps.variant.outputs.slug }}-windows-x64
+          path: package/*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: package/*.zip
+          generate_release_notes: true
+          fail_on_unmatched_files: true

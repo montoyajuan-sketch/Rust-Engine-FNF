@@ -1,5 +1,7 @@
 # Rust Engine FNF 0.7.0h
 
+[![Build](https://github.com/montoyajuan-sketch/Rust-Engine-FNF/actions/workflows/build.yml/badge.svg)](https://github.com/montoyajuan-sketch/Rust-Engine-FNF/actions/workflows/build.yml)
+
 Engine de ritmo 2D desarrollado en Rust con Macroquad. El proyecto carga charts y recursos con estructura de Psych Engine e incluye sistemas de gameplay, menús, compatibilidad con scripts Lua y juego Online alojado por uno de los jugadores.
 
 ## Recursos del juego
@@ -19,7 +21,7 @@ Las dependencias Rust modificadas necesarias para compilar están en vendor/. Lo
 
 ## Compilar Windows
 
-Versión oficial sin código ni controles móviles:
+Versión oficial sin controles móviles:
 
 ~~~bat
 tools\build_windows.bat -nomobile
@@ -40,7 +42,17 @@ cargo fmt --all -- --check
 
 La feature mobile-controls está activada por defecto para conservar los controles en compilaciones móviles. Usa --no-default-features para excluirla en Windows.
 
+Las pruebas cargo test requieren la carpeta local assets/ para validar los atlas y recursos. La compilación en sí no necesita assets: los XML de los atlas se leen en tiempo de ejecución.
+
 Los paquetes generados se guardan en dist/, carpeta local excluida del repositorio. Para iniciar el EXE de desarrollo usa tools/run_dev.bat después de compilar.
+
+## Compilación automática con GitHub Actions
+
+El flujo .github/workflows/build.yml compila en Windows x64 cada push a main, cada pull request y cada tag v*. También puede lanzarse manualmente desde la pestaña Actions con la opción de generar la vista previa con controles móviles.
+
+El artefacto descargable contiene el EXE, el runtime Online y las dependencias npm, pero no incluye assets/ ni mods/. Añade tu carpeta assets/ autorizada junto al EXE antes de jugar. El repositorio no redistribuye recursos del juego ni contenido de terceros.
+
+Los tags con formato v* publican además el ZIP en la sección Releases del repositorio.
 
 ## Modo Online
 
