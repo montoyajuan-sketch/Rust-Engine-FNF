@@ -1271,6 +1271,8 @@ pub struct PlayState {
     pub lastJudgementNoteSplash: bool,
 
     pub healthBar: Bar,
+    /// Health bar frame currently loaded by `healthBarStyle`.
+    appliedHealthBarStyle: String,
     pub timeBar: Bar,
     pub iconP1: HealthIcon,
     pub iconP2: HealthIcon,
@@ -1597,6 +1599,7 @@ impl PlayState {
             lastJudgementNoteSplash: false,
 
             healthBar,
+            appliedHealthBarStyle: "healthBar".to_string(),
             timeBar,
             iconP1,
             iconP2,
@@ -5481,6 +5484,9 @@ impl PlayState {
         // Psych PlayState loads stageUI from StageData before spawning notes
         // or splashes; this also selects the pre-baked pixel splash atlas.
         self.setStageUI(&stage_data.stageUI).await;
+        // Psych swaps the health bar frame before building the HUD for the
+        // next chart. resizeHud() later centers the new texture width.
+        self.apply_health_bar_style().await;
         // Load judgement HUD textures once during the loading screen instead
         // of hitting the disk on every note, especially during Botplay.
         self.preload_judgement_textures().await;
@@ -8568,6 +8574,25 @@ impl PlayState {
         self.iconP4.currentFrame = opponent_frame;
     }
 
+    /// Applies Psych's `healthBarStyle` to the HUD frame. Called while a song
+    /// loads so the following resizeHud() centers the new texture width.
+    pub async fn apply_health_bar_style(&mut self) {
+        let requested = health_bar_texture_for_style(&self.ClientPrefs.data.healthBarStyle);
+        if self.appliedHealthBarStyle == requested {
+            return;
+        }
+        self.healthBar.changeImage(requested, "", "").await;
+        // A missing style asset must not leave the HUD without its frame.
+        if self.healthBar.bg.is_none() && requested != "healthBar" {
+            self.healthBar.changeImage("healthBar", "", "").await;
+        }
+        self.appliedHealthBarStyle = requested.to_string();
+        self.healthBar.x = (CANVAS_WIDTH - self.healthBar.width()) / 2.0;
+        self.healthBar.bg_x = self.healthBar.x;
+        self.healthBar.bg_y = self.healthBar.y;
+        self.healthBar.updateBar();
+    }
+
     pub fn reloadHealthBarColors(&mut self) {
         self.healthBar.leftToRight = self.ClientPrefs.data.opponentplay;
         self.healthBar.updateBar();
@@ -9739,6 +9764,15 @@ fn time_bar_shows_song_name(kind: &str) -> bool {
     matches!(kind, "Song Name" | "Song Name + Time")
 }
 
+/// Maps Psych's `healthBarStyle` preference to its HUD frame texture.
+fn health_bar_texture_for_style(style: &str) -> &'static str {
+    match style.trim().to_ascii_lowercase().as_str() {
+        "dave engine" => "DnBHealthBar",
+        "doki doki+" => "dokiHealthBar",
+        _ => "healthBar",
+    }
+}
+
 fn format_time_ms(milliseconds: f32) -> String {
     formatTime((milliseconds / 1000.0).floor().max(0.0) as u32)
 }
@@ -9776,12 +9810,12 @@ fn formatTime(seconds: u32) -> String {
 mod tests {
     use super::{
         active_note_start, automatic_strum_side, equipped_skin_character_name,
-        is_hidden_opponent_effect, lua_font_asset_path, note_time_prefix_len, online_is_local_note,
-        online_note_strum_side, opponent_side_alpha, parse_event_bool, parse_event_number,
-        parse_screen_shake_pair, parse_strum_tween_target, psych_botplay_note_ready,
-        psych_health_after_hit, psych_health_after_miss, psych_health_icon_beat_rotation,
-        psych_health_icon_frames, psych_note_strum_side, psych_scroll_speed,
-        psych_step_at_position, ratingNameForPercent, resolve_lua_tween_target,
+        health_bar_texture_for_style, is_hidden_opponent_effect, lua_font_asset_path,
+        note_time_prefix_len, online_is_local_note, online_note_strum_side, opponent_side_alpha,
+        parse_event_bool, parse_event_number, parse_screen_shake_pair, parse_strum_tween_target,
+        psych_botplay_note_ready, psych_health_after_hit, psych_health_after_miss,
+        psych_health_icon_beat_rotation, psych_health_icon_frames, psych_note_strum_side,
+        psych_scroll_speed, psych_step_at_position, ratingNameForPercent, resolve_lua_tween_target,
         set_bar_background_script_property, set_bar_script_property, smooth_health_step,
         time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text, time_bar_text,
         translate_psych_shader_source, trim_receptor_effects, visible_note_range,
@@ -10195,6 +10229,15 @@ mod tests {
         assert!((smooth_health_step(1.0, 0.5, 120) - 0.975).abs() < 0.0001);
         assert!((smooth_health_step(1.0, 0.5, 240) - 0.9875).abs() < 0.0001);
         assert_eq!(smooth_health_step(0.5, 0.5, 60), 0.5);
+    }
+
+    #[test]
+    fn health_bar_styles_use_the_psych_texture_names() {
+        assert_eq!(health_bar_texture_for_style("Vanilla"), "healthBar");
+        assert_eq!(health_bar_texture_for_style("Dave Engine"), "DnBHealthBar");
+        assert_eq!(health_bar_texture_for_style("Doki Doki+"), "dokiHealthBar");
+        assert_eq!(health_bar_texture_for_style("doki doki+"), "dokiHealthBar");
+        assert_eq!(health_bar_texture_for_style("unknown"), "healthBar");
     }
 
     #[test]

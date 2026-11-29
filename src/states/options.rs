@@ -342,6 +342,7 @@ enum StringKey {
     RatingType,
     RatingQuotes,
     MenuSong,
+    HealthBarStyle,
     ScrollType,
     #[cfg(feature = "mobile-controls")]
     HitboxLocation,
@@ -1039,6 +1040,12 @@ impl OptionsMenu {
                     "If unchecked, disables the score text growing when you hit a note.",
                     BoolKey::ScoreZoom,
                 ));
+                rows.push(SettingRow::choice(
+                    "Health Bar Style:",
+                    "How would you like your health bar to look?",
+                    StringKey::HealthBarStyle,
+                    &["Vanilla", "Dave Engine", "Doki Doki+"],
+                ));
                 rows.push(SettingRow::float(
                     "Health Bar Opacity",
                     "How transparent the health bar and icons should be.",
@@ -1662,6 +1669,7 @@ impl OptionsMenu {
             StringKey::RatingType => self.data.ratingType.clone(),
             StringKey::RatingQuotes => self.data.rateNameStuff.clone(),
             StringKey::MenuSong => self.data.daMenuMusic.clone(),
+            StringKey::HealthBarStyle => self.data.healthBarStyle.clone(),
             StringKey::ScrollType => self.data.scrolltype.clone(),
             #[cfg(feature = "mobile-controls")]
             StringKey::HitboxLocation => self.data.hitboxLocation.clone(),
@@ -1677,6 +1685,7 @@ impl OptionsMenu {
             StringKey::RatingType => self.data.ratingType = value,
             StringKey::RatingQuotes => self.data.rateNameStuff = value,
             StringKey::MenuSong => self.data.daMenuMusic = value,
+            StringKey::HealthBarStyle => self.data.healthBarStyle = value,
             #[cfg(feature = "mobile-controls")]
             StringKey::HitboxLocation => self.data.hitboxLocation = value,
             StringKey::ScrollType => {
@@ -1926,6 +1935,7 @@ impl OptionsMenu {
                     StringKey::RatingType => defaults.ratingType,
                     StringKey::RatingQuotes => defaults.rateNameStuff,
                     StringKey::MenuSong => defaults.daMenuMusic,
+                    StringKey::HealthBarStyle => defaults.healthBarStyle,
                     StringKey::ScrollType => defaults.scrolltype,
                     #[cfg(feature = "mobile-controls")]
                     StringKey::HitboxLocation => defaults.hitboxLocation,
@@ -4175,6 +4185,8 @@ mod tests {
             "\"Simple Rating Popups\"",
             "\"Rating Style:\"",
             "\"Menu Song:\"",
+            "\"Health Bar Style:\"",
+            "&[\"Vanilla\", \"Dave Engine\", \"Doki Doki+\"]",
             "\"Health Tweening\"",
             "\"FPS Update Frequency\"",
             "\"Show Peak RAM\"",
@@ -4197,6 +4209,7 @@ mod tests {
             "StringKey::RatingType",
             "StringKey::RatingQuotes",
             "StringKey::MenuSong",
+            "StringKey::HealthBarStyle",
             "FloatKey::OppNoteAlpha",
             "IntKey::FpsRate",
             "BoolKey::ShowMaxRam",

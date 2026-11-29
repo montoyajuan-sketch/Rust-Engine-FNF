@@ -119,6 +119,8 @@ pub struct ClientPrefsData {
     pub opponentplay: bool,
     pub downScroll: bool,
     pub hideHud: bool,
+    /// Psych's "Health Bar Style": Vanilla, Dave Engine, or Doki Doki+.
+    pub healthBarStyle: String,
     pub healthBarAlpha: f32,
     /// Psych's "Health Tweening": the health bar catches up smoothly.
     pub smoothHealth: bool,
@@ -239,6 +241,7 @@ impl Default for ClientPrefsData {
             opponentplay: false,
             downScroll: false,
             hideHud: false,
+            healthBarStyle: "Vanilla".to_string(),
             healthBarAlpha: 1.0,
             smoothHealth: true,
             timeBarType: "Time Left".to_string(),
@@ -386,6 +389,7 @@ mod tests {
         assert!(prefs.showMaxRam);
         assert!(!prefs.debugInfo);
         assert!(prefs.smoothHealth);
+        assert_eq!(prefs.healthBarStyle, "Vanilla");
         assert_eq!(prefs.framerate, 60);
         assert_eq!(prefs.pauseMusic, "Tea Time");
     }
@@ -412,6 +416,7 @@ mod tests {
         prefs.showMaxRam = false;
         prefs.debugInfo = true;
         prefs.smoothHealth = false;
+        prefs.healthBarStyle = "Doki Doki+".to_string();
         prefs.ratingOffset = -12.0;
         prefs.scrolltype = "constant".to_string();
         prefs.scrollspeed = 2.5;
@@ -443,6 +448,7 @@ mod tests {
         assert!(!restored.showMaxRam);
         assert!(restored.debugInfo);
         assert!(!restored.smoothHealth);
+        assert_eq!(restored.healthBarStyle, "Doki Doki+");
         assert_eq!(restored.ratingOffset, -12.0);
         assert_eq!(restored.scrolltype, "constant");
         assert_eq!(restored.scrollspeed, 2.5);
