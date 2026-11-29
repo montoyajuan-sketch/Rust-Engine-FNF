@@ -230,8 +230,8 @@ pub fn rating_name_for_quotes(quotes: &[RatingQuote], percent: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        PSYCH_QUOTES, available_quote_sets, default_rating_name, load_rating_quotes,
-        parse_rating_quotes, rating_name_for_quotes,
+        PSYCH_QUOTES, available_quote_sets, builtin_quotes, default_rating_name,
+        parse_rating_quotes, quotes_from_pairs, rating_name_for_quotes,
     };
 
     #[test]
@@ -249,7 +249,9 @@ mod tests {
 
     #[test]
     fn embedded_psych_quotes_match_the_previous_defaults() {
-        let quotes = load_rating_quotes("Psych Quotes");
+        // Use the embedded list directly: an install with `Psych Quotes.txt`
+        // in assets legitimately loads the longer JS Engine list instead.
+        let quotes = quotes_from_pairs(builtin_quotes("Psych Quotes").expect("embedded quotes"));
         assert_eq!(quotes.len(), PSYCH_QUOTES.len());
         for (percent, expected) in [
             (0.0, "You Suck!"),
