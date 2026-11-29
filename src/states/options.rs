@@ -3450,9 +3450,37 @@ fn draw_psych_text(
     scale: f32,
     bold: bool,
 ) -> f32 {
+    let baseline = if bold { 70.0 } else { 110.0 };
+    let (glyphs, total_width) = psych_text_glyphs(atlas, text, scale, bold);
+
+    let mut cursor = 0.0;
+    for (frame, advance) in glyphs {
+        if let Some(frame) = frame {
+            draw_texture_ex(
+                texture,
+                x + cursor + frame.frame_x * scale,
+                y + (baseline - frame.frame_height + frame.frame_y) * scale,
+                Color::new(1.0, 1.0, 1.0, alpha),
+                DrawTextureParams {
+                    dest_size: Some(vec2(frame.source.w * scale, frame.source.h * scale)),
+                    source: Some(frame.source),
+                    ..Default::default()
+                },
+            );
+        }
+        cursor += advance;
+    }
+    total_width
+}
+
+fn psych_text_glyphs(
+    atlas: &NoteAtlas,
+    text: &str,
+    scale: f32,
+    bold: bool,
+) -> (Vec<(Option<AtlasFrame>, f32)>, f32) {
     let mut glyphs: Vec<(Option<AtlasFrame>, f32)> = Vec::new();
     let style = if bold { "bold" } else { "normal" };
-    let baseline = if bold { 70.0 } else { 110.0 };
     let mut total_width = 0.0;
 
     for character in text.chars() {
@@ -3502,24 +3530,11 @@ fn draw_psych_text(
         glyphs.push((frame, advance));
     }
 
-    let mut cursor = 0.0;
-    for (frame, advance) in glyphs {
-        if let Some(frame) = frame {
-            draw_texture_ex(
-                texture,
-                x + cursor + frame.frame_x * scale,
-                y + (baseline - frame.frame_height + frame.frame_y) * scale,
-                Color::new(1.0, 1.0, 1.0, alpha),
-                DrawTextureParams {
-                    dest_size: Some(vec2(frame.source.w * scale, frame.source.h * scale)),
-                    source: Some(frame.source),
-                    ..Default::default()
-                },
-            );
-        }
-        cursor += advance;
-    }
-    total_width
+    (glyphs, total_width)
+}
+
+pub(crate) fn measure_bold_text(atlas: &NoteAtlas, text: &str, scale: f32) -> f32 {
+    psych_text_glyphs(atlas, text, scale, true).1
 }
 
 fn create_rgb_wheel_texture() -> Texture2D {

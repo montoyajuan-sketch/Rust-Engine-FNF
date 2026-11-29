@@ -5,18 +5,105 @@ use crate::canvas::{CANVAS_HEIGHT, CANVAS_WIDTH, current_viewport};
 use crate::objects::note_atlas::{AtlasFrame, NoteAtlas};
 use crate::states::input::ControlInputFrame;
 use crate::states::layout_editor::{LayoutEditor, LayoutItem};
+use crate::states::options::{draw_bold_text, measure_bold_text};
 use macroquad::audio::{PlaySoundParams, Sound, play_sound, stop_sound};
 use macroquad::input::{TouchPhase, touches};
 use macroquad::prelude::*;
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const TITLE_BPM: f32 = 102.0;
 const TITLE_FPS: f32 = 24.0;
 const TITLE_CONFIRM_FADE_DURATION: f32 = 0.7;
+const TITLE_INTRO_DELAY: f32 = 3.0;
+const TITLE_INTRO_BASE_Y: f32 = 200.0;
+const TITLE_INTRO_LINE_SPACING: f32 = 60.0;
+const TITLE_INTRO_TEXT_PATH: &str = "assets/data/introText.txt";
 const LOGO_POSITION: Vec2 = Vec2::new(-150.0, -100.0);
 const GF_POSITION: Vec2 = Vec2::new(512.0, 40.0);
 const ENTER_POSITION: Vec2 = Vec2::new(100.0, 576.0);
 const TITLE_ENTER_SCALE: f32 = 0.73 * 1.4999995;
+
+static TITLE_INTRO_PLAYED: AtomicBool = AtomicBool::new(false);
+
+/// Psych Engine's introText.txt, embedded so the title intro still works when
+/// the optional assets folder does not ship the text file. Mods can override
+/// it with assets/data/introText.txt.
+const DEFAULT_INTRO_TEXT: &str = r#"shoutouts to tom fulp--lmao
+Ludum dare--extraordinaire
+cyberzone--coming soon
+love to thriftman--swag
+ultimate rhythm gaming--probably
+dope ass game--playstation magazine
+in loving memory of--henryeyes
+dancin--forever
+funkin--forever
+ritz dx--rest in peace lol
+rate five--pls no blam
+rhythm gaming--ultimate
+game of the year--forever
+you already know--we really out here
+rise and grind--love to luis
+like parappa--but cooler
+album of the year--chuckie finster
+free gitaroo man--with love to wandaboy
+better than geometry dash--fight me robtop
+kiddbrute for president--vote now
+play dead estate--on newgrounds
+this is a god damn prototype--we workin on it okay
+women are real--this is official
+too over exposed--newgrounds cant handle us
+Hatsune Miku--biggest inspiration
+too many people--my head hurts
+newgrounds--forever
+refined taste in music--if i say so myself
+his name isnt keith--dumb eggy lol
+his name isnt evan--silly tiktok
+stream chuckie finster--on spotify
+never forget to--pray to god
+dont play rust--we only funkin
+good bye--my penis
+dababy--biggest inspiration
+fashionably late--but here it is
+yooooooooooo--yooooooooo
+pico funny--pico funny
+updates each friday--on time every time
+shoutouts to mason--for da homies
+bonk--get in the discord call
+this isn't a copy of ke--*vine boom*
+we do a little trolling--h
+sexiest engine--in da block
+he's named evilsk8er--not evilsker
+actual functional--input system
+its nerf--or nothing
+penis--balls even
+fnf is not for kids--go outside
+little herobrine--im cumming in your mom
+what you know about--rolling down in the deep
+oh god i'm white--and i'm on twitter
+i gotta--bucket of chicken
+dream stans--literally scare me
+weeg mod--check it out
+what da dog--doin
+go mango go--go mango go
+go pico yeah yeah--*twerks cutely*
+forever engine--my beloved
+wash your hands--stay safe bro
+wear a mask--even if vaccinated
+you dont understand--i hate society as a whole
+psych engine port--fatherless behavior
+i made a psych port--free clout yay
+wanna work on my fnf--fnf mod
+gazozoz--sickest bomb recoveries
+atvdriver--the rats are coming
+pessy--pure perfection
+pessy mod--coming soon
+maliciousbunny--biggest cutie in the world
+luquinhas--voce eh a coisa mais feliz
+mansour says--fnf is shit lol
+medodecordas self promote--watch?v=dQw4w9WgXcQ
+ezhalt says--olha a bombaaa
+stevan--love cats"#;
 
 pub struct MenuMusic {
     sound: Option<Sound>,
@@ -80,6 +167,15 @@ pub struct TitleScreen {
     gf_elapsed: f32,
     transition_elapsed: Option<f32>,
     confirm_sound: Option<Sound>,
+    alphabet_texture: Option<Texture2D>,
+    alphabet_atlas: NoteAtlas,
+    cur_wacky: (String, String),
+    intro_delay_elapsed: f32,
+    intro_started: bool,
+    intro_skipped: bool,
+    sick_beats: u32,
+    intro_text: Vec<String>,
+    intro_offset: f32,
 }
 
 impl TitleScreen {
@@ -120,11 +216,16 @@ impl TitleScreen {
             .await
             .ok();
         next_frame().await;
+        let alphabet_texture = mod_support::load_texture("assets/images/alphabet.png")
+            .await
+            .ok();
+        next_frame().await;
 
         for texture in [
             logo_texture.as_ref(),
             gf_texture.as_ref(),
             enter_texture.as_ref(),
+            alphabet_texture.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -139,6 +240,10 @@ impl TitleScreen {
         let logo_atlas = read_atlas("assets/images/logoBumpin.xml");
         let gf_atlas = read_atlas("assets/images/gfDanceTitle.xml");
         let enter_atlas = read_atlas("assets/images/titleEnter.xml");
+        let alphabet_atlas = read_atlas("assets/images/alphabet.xml");
+        let wacky_lines = load_intro_text_lines();
+        let cur_wacky = random_intro_line(&wacky_lines);
+        let play_intro = !TITLE_INTRO_PLAYED.swap(true, Ordering::Relaxed);
         let confirm_sound = mod_support::load_sound("assets/sounds/confirmMenu.ogg")
             .await
             .ok();
@@ -163,6 +268,15 @@ impl TitleScreen {
             gf_elapsed: 0.0,
             transition_elapsed: None,
             confirm_sound,
+            alphabet_texture,
+            alphabet_atlas,
+            cur_wacky,
+            intro_delay_elapsed: 0.0,
+            intro_started: !play_intro,
+            intro_skipped: !play_intro,
+            sick_beats: 0,
+            intro_text: Vec::new(),
+            intro_offset: 0.0,
         }
     }
 
@@ -173,6 +287,13 @@ impl TitleScreen {
         if let Some(transition) = self.transition_elapsed.as_mut() {
             *transition = (*transition + dt).min(TITLE_CONFIRM_FADE_DURATION);
             return *transition >= TITLE_CONFIRM_FADE_DURATION;
+        }
+
+        if !self.intro_started {
+            self.intro_delay_elapsed = (self.intro_delay_elapsed + dt).min(TITLE_INTRO_DELAY);
+            if self.intro_delay_elapsed >= TITLE_INTRO_DELAY {
+                self.intro_started = true;
+            }
         }
 
         self.beat_elapsed += dt;
@@ -188,6 +309,10 @@ impl TitleScreen {
             } else {
                 self.dancing_right = !self.dancing_right;
             }
+            if self.intro_started && !self.intro_skipped {
+                self.sick_beats += 1;
+                self.advance_intro();
+            }
         }
 
         self.logo_elapsed += dt;
@@ -199,19 +324,47 @@ impl TitleScreen {
             || pointer_just_pressed();
 
         if pressed {
-            self.transition_elapsed = Some(0.0);
-            if let Some(sound) = self.confirm_sound.as_ref() {
-                play_sound(
-                    sound,
-                    PlaySoundParams {
-                        looped: false,
-                        volume: 0.7,
-                    },
-                );
+            if !self.intro_skipped {
+                // Psych's first confirm skips the intro; the next one enters
+                // the main menu.
+                self.skip_intro();
+            } else {
+                self.transition_elapsed = Some(0.0);
+                if let Some(sound) = self.confirm_sound.as_ref() {
+                    play_sound(
+                        sound,
+                        PlaySoundParams {
+                            looped: false,
+                            volume: 0.7,
+                        },
+                    );
+                }
             }
         }
 
         false
+    }
+
+    fn advance_intro(&mut self) {
+        if self.sick_beats >= 17 {
+            self.skip_intro();
+            return;
+        }
+        if let Some((lines, offset)) = intro_cue(self.sick_beats, &self.cur_wacky, &self.intro_text)
+        {
+            self.intro_text = lines;
+            self.intro_offset = offset;
+        }
+    }
+
+    fn skip_intro(&mut self) {
+        if self.intro_skipped {
+            return;
+        }
+        self.intro_started = true;
+        self.intro_skipped = true;
+        self.intro_text.clear();
+        self.intro_offset = 0.0;
     }
 
     pub fn editor_items(&self) -> Vec<LayoutItem> {
@@ -313,6 +466,26 @@ impl TitleScreen {
             }
         }
 
+        if !self.intro_skipped {
+            if let Some(texture) = self.alphabet_texture.as_ref() {
+                for (index, line) in self.intro_text.iter().enumerate() {
+                    let y = TITLE_INTRO_BASE_Y
+                        + index as f32 * TITLE_INTRO_LINE_SPACING
+                        + self.intro_offset;
+                    let width = measure_bold_text(&self.alphabet_atlas, line, 1.0);
+                    draw_bold_text(
+                        texture,
+                        &self.alphabet_atlas,
+                        line,
+                        (CANVAS_WIDTH - width) * 0.5,
+                        y,
+                        1.0,
+                        1.0,
+                    );
+                }
+            }
+        }
+
         if let Some(transition) = self.transition_elapsed {
             let alpha = title_confirm_fade_alpha(transition);
             if alpha > 0.0 {
@@ -326,6 +499,81 @@ impl TitleScreen {
             }
         }
     }
+}
+
+fn intro_cue(
+    beat: u32,
+    wacky: &(String, String),
+    current: &[String],
+) -> Option<(Vec<String>, f32)> {
+    match beat {
+        2 => Some((vec!["Psych Engine by".to_string()], 40.0)),
+        4 => {
+            let mut lines = current.to_vec();
+            lines.push("Shadow Mario".to_string());
+            lines.push("Riveren".to_string());
+            Some((lines, 40.0))
+        }
+        5 => Some((Vec::new(), 0.0)),
+        6 => Some((vec!["HUSS HUSS HUSS".to_string()], 0.0)),
+        9 => Some((Vec::new(), 0.0)),
+        10 => Some((vec![wacky.0.clone()], 0.0)),
+        12 => {
+            let mut lines = current.to_vec();
+            lines.push(wacky.1.clone());
+            Some((lines, 0.0))
+        }
+        13 => Some((Vec::new(), 0.0)),
+        14 => Some((vec!["Friday".to_string()], 0.0)),
+        15 => {
+            let mut lines = current.to_vec();
+            lines.push("Night".to_string());
+            Some((lines, 0.0))
+        }
+        16 => {
+            let mut lines = current.to_vec();
+            lines.push("Funkin".to_string());
+            Some((lines, 0.0))
+        }
+        _ => None,
+    }
+}
+
+fn load_intro_text_lines() -> Vec<(String, String)> {
+    let mut parsed = mod_support::merged_text_lines(TITLE_INTRO_TEXT_PATH)
+        .iter()
+        .filter_map(|line| parse_intro_line(line))
+        .collect::<Vec<_>>();
+    if parsed.is_empty() {
+        parsed = DEFAULT_INTRO_TEXT
+            .lines()
+            .filter_map(parse_intro_line)
+            .collect();
+    }
+    if parsed.is_empty() {
+        vec![("Friday".to_string(), "Night Funkin".to_string())]
+    } else {
+        parsed
+    }
+}
+
+fn parse_intro_line(line: &str) -> Option<(String, String)> {
+    let (left, right) = line.split_once("--")?;
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_empty() || right.is_empty() {
+        None
+    } else {
+        Some((left.to_string(), right.to_string()))
+    }
+}
+
+fn random_intro_line(lines: &[(String, String)]) -> (String, String) {
+    if lines.is_empty() {
+        return ("Friday".to_string(), "Night Funkin".to_string());
+    }
+    let index = macroquad::rand::gen_range(0, lines.len() as i32) as usize;
+    lines[index].clone()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -946,8 +1194,8 @@ fn pointer_just_pressed() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        TITLE_CONFIRM_FADE_DURATION, freeplay_button_rect, options_button_rect, options_label_rect,
-        title_confirm_fade_alpha,
+        TITLE_CONFIRM_FADE_DURATION, TITLE_INTRO_DELAY, freeplay_button_rect, intro_cue,
+        options_button_rect, options_label_rect, parse_intro_line, title_confirm_fade_alpha,
     };
     use crate::objects::note_atlas::NoteAtlas;
 
@@ -987,6 +1235,70 @@ mod tests {
         assert!(title_confirm_fade_alpha(0.35) < 0.04);
         assert_eq!(title_confirm_fade_alpha(TITLE_CONFIRM_FADE_DURATION), 0.0);
         assert_eq!(title_confirm_fade_alpha(1.0), 0.0);
+    }
+
+    #[test]
+    fn title_intro_starts_after_three_seconds() {
+        assert_eq!(TITLE_INTRO_DELAY, 3.0);
+    }
+
+    #[test]
+    fn title_intro_replaces_newgrounds_with_huss_and_has_no_logo_cue() {
+        let wacky = ("dancin".to_string(), "forever".to_string());
+        let (lines, offset) = intro_cue(6, &wacky, &[]).expect("beat 6 must show HUSS");
+        assert_eq!(lines, vec!["HUSS HUSS HUSS".to_string()]);
+        assert_eq!(offset, 0.0);
+        // Beat 8 used to reveal the Newgrounds logo; now it keeps the HUSS text.
+        assert!(intro_cue(8, &wacky, &lines).is_none());
+        assert!(
+            intro_cue(9, &wacky, &lines).is_some_and(|(lines, _)| lines.is_empty()),
+            "the HUSS text must disappear on beat 9"
+        );
+    }
+
+    #[test]
+    fn title_intro_recreates_psych_beat_text_sequence() {
+        let wacky = ("dancin".to_string(), "forever".to_string());
+        let mut lines = Vec::new();
+        let mut offset = 0.0;
+        for beat in 2..=16 {
+            if let Some((next_lines, next_offset)) = intro_cue(beat, &wacky, &lines) {
+                lines = next_lines;
+                offset = next_offset;
+            }
+        }
+        assert_eq!(
+            lines,
+            vec![
+                "Friday".to_string(),
+                "Night".to_string(),
+                "Funkin".to_string()
+            ]
+        );
+        assert_eq!(offset, 0.0);
+    }
+
+    #[test]
+    fn intro_text_parser_splits_psych_lines() {
+        assert_eq!(
+            parse_intro_line("shoutouts to tom fulp--lmao"),
+            Some(("shoutouts to tom fulp".to_string(), "lmao".to_string()))
+        );
+        assert_eq!(parse_intro_line("missing separator"), None);
+    }
+
+    #[test]
+    fn embedded_intro_text_parses_into_psych_pairs() {
+        let lines = super::DEFAULT_INTRO_TEXT
+            .lines()
+            .filter_map(parse_intro_line)
+            .collect::<Vec<_>>();
+        assert!(lines.len() > 50);
+        assert!(
+            lines
+                .iter()
+                .any(|(left, right)| left == "dancin" && right == "forever")
+        );
     }
 
     #[test]
