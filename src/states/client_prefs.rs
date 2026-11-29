@@ -66,8 +66,30 @@ pub struct ClientPrefsData {
     /// Maximum simultaneous sustain splashes (hold covers) per receptor.
     /// 0 disables the limit.
     pub sustainSplashLimit: i32,
+    /// Psych's "Note Splashes" toggle: when off, Sick hits do not spawn particles.
+    pub noteSplashes: bool,
+    /// Psych's "Opponent Note Splashes" toggle.
+    pub oppNoteSplashes: bool,
     /// Disables RGBPalette recoloring for notes and note splashes.
     pub disableNoteRGB: bool,
+    /// Draws a live notes-per-second counter during gameplay.
+    pub showNPS: bool,
+    /// Draws moving notes. Receptors and the chart keep working when this is off.
+    pub showNotes: bool,
+    /// Alpha used by the automatic/opponent note field while Middlescroll is on.
+    pub oppNoteAlpha: f32,
+    /// Draws how many notes are currently rendered on screen.
+    pub showRenderedNotes: bool,
+    /// Hides the BOTPLAY watermark when Botplay is active.
+    pub botplayWatermark: bool,
+    /// Fades the BOTPLAY watermark in and out instead of leaving it static.
+    pub botTxtFade: bool,
+    /// How many frames the performance overlay waits before refreshing the FPS number.
+    pub fpsRate: i32,
+    /// Shows the peak RAM value next to the current memory usage.
+    pub showMaxRam: bool,
+    /// Adds frame time and screen size to the performance overlay.
+    pub debugInfo: bool,
     pub ghostTapping: bool,
     pub noReset: bool,
     pub hitsoundVolume: f32,
@@ -88,6 +110,8 @@ pub struct ClientPrefsData {
     pub downScroll: bool,
     pub hideHud: bool,
     pub healthBarAlpha: f32,
+    /// Psych's "Health Tweening": the health bar catches up smoothly.
+    pub smoothHealth: bool,
     pub timeBarType: String,
     pub noteOffset: f32,
     pub ratingOffset: f32,
@@ -168,7 +192,18 @@ impl Default for ClientPrefsData {
             splashAlpha: 0.6,
             splashLimit: 15,
             sustainSplashLimit: 15,
+            noteSplashes: true,
+            oppNoteSplashes: true,
             disableNoteRGB: false,
+            showNPS: true,
+            showNotes: true,
+            oppNoteAlpha: 0.35,
+            showRenderedNotes: false,
+            botplayWatermark: true,
+            botTxtFade: true,
+            fpsRate: 1,
+            showMaxRam: true,
+            debugInfo: false,
             ghostTapping: true,
             noReset: false,
             hitsoundVolume: 0.0,
@@ -189,6 +224,7 @@ impl Default for ClientPrefsData {
             downScroll: false,
             hideHud: false,
             healthBarAlpha: 1.0,
+            smoothHealth: true,
             timeBarType: "Time Left".to_string(),
             noteOffset: 0.0,
             ratingOffset: 0.0,
@@ -322,6 +358,18 @@ mod tests {
         assert_eq!(prefs.splashAlpha, 0.6);
         assert_eq!(prefs.splashLimit, 15);
         assert_eq!(prefs.sustainSplashLimit, 15);
+        assert!(prefs.noteSplashes);
+        assert!(prefs.oppNoteSplashes);
+        assert!(prefs.showNPS);
+        assert!(prefs.showNotes);
+        assert_eq!(prefs.oppNoteAlpha, 0.35);
+        assert!(!prefs.showRenderedNotes);
+        assert!(prefs.botplayWatermark);
+        assert!(prefs.botTxtFade);
+        assert_eq!(prefs.fpsRate, 1);
+        assert!(prefs.showMaxRam);
+        assert!(!prefs.debugInfo);
+        assert!(prefs.smoothHealth);
         assert_eq!(prefs.framerate, 60);
         assert_eq!(prefs.pauseMusic, "Tea Time");
     }
@@ -336,6 +384,18 @@ mod tests {
         prefs.splashSkin = "Diamond".to_string();
         prefs.splashLimit = 7;
         prefs.sustainSplashLimit = 9;
+        prefs.noteSplashes = false;
+        prefs.oppNoteSplashes = false;
+        prefs.showNPS = false;
+        prefs.showNotes = false;
+        prefs.oppNoteAlpha = 0.65;
+        prefs.showRenderedNotes = true;
+        prefs.botplayWatermark = false;
+        prefs.botTxtFade = false;
+        prefs.fpsRate = 30;
+        prefs.showMaxRam = false;
+        prefs.debugInfo = true;
+        prefs.smoothHealth = false;
         prefs.ratingOffset = -12.0;
         prefs.scrolltype = "constant".to_string();
         prefs.scrollspeed = 2.5;
@@ -355,6 +415,18 @@ mod tests {
         assert_eq!(restored.splashSkin, "Diamond");
         assert_eq!(restored.splashLimit, 7);
         assert_eq!(restored.sustainSplashLimit, 9);
+        assert!(!restored.noteSplashes);
+        assert!(!restored.oppNoteSplashes);
+        assert!(!restored.showNPS);
+        assert!(!restored.showNotes);
+        assert_eq!(restored.oppNoteAlpha, 0.65);
+        assert!(restored.showRenderedNotes);
+        assert!(!restored.botplayWatermark);
+        assert!(!restored.botTxtFade);
+        assert_eq!(restored.fpsRate, 30);
+        assert!(!restored.showMaxRam);
+        assert!(restored.debugInfo);
+        assert!(!restored.smoothHealth);
         assert_eq!(restored.ratingOffset, -12.0);
         assert_eq!(restored.scrolltype, "constant");
         assert_eq!(restored.scrollspeed, 2.5);

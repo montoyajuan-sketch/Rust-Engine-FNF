@@ -259,11 +259,24 @@ enum BoolKey {
     CacheOnGpu,
     HideHud,
     DisableNoteRGB,
+    NoteSplashes,
+    OppNoteSplashes,
+    ShowNps,
+    ShowCombo,
+    ShowComboNumbers,
+    ShowRatings,
+    ShowNotes,
+    ShowRenderedNotes,
+    BotplayWatermark,
+    BotplayTextFade,
     Flashing,
     CameraZooms,
     ScoreZoom,
     ShowFps,
     ShowMemory,
+    ShowMaxRam,
+    DebugInfo,
+    SmoothHealth,
     UnlimitedFps,
     ComboStacking,
     DownScroll,
@@ -289,6 +302,7 @@ enum BoolKey {
 enum FloatKey {
     SplashAlpha,
     HealthBarAlpha,
+    OppNoteAlpha,
     HitsoundVolume,
     #[cfg(feature = "mobile-controls")]
     MobileHitboxAlpha,
@@ -307,6 +321,7 @@ enum FloatKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IntKey {
     Framerate,
+    FpsRate,
     #[cfg(feature = "mobile-controls")]
     MobileControlsMode,
     RatingOffset,
@@ -858,6 +873,66 @@ impl OptionsMenu {
                     "%",
                 ));
                 rows.push(SettingRow::toggle(
+                    "Note Splashes",
+                    "If unchecked, hitting Sick! notes won't show particles.",
+                    BoolKey::NoteSplashes,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Opponent Note Splashes",
+                    "If checked, opponent note hits will show particles.",
+                    BoolKey::OppNoteSplashes,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Show NPS",
+                    "If checked, the game will show your current notes per second.",
+                    BoolKey::ShowNps,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Show Combo",
+                    "If checked, the game will show the combo word when you hit notes.",
+                    BoolKey::ShowCombo,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Show Combo Numbers",
+                    "If unchecked, combo numbers won't pop up when hitting notes.",
+                    BoolKey::ShowComboNumbers,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Show Ratings",
+                    "If unchecked, judgement sprites won't pop up when hitting notes.",
+                    BoolKey::ShowRatings,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Show Notes",
+                    "If unchecked, moving notes become invisible but can still be played.",
+                    BoolKey::ShowNotes,
+                ));
+                rows.push(SettingRow::float(
+                    "Opponent Note Opacity",
+                    "How visible opponent notes are while Middlescroll is enabled.",
+                    FloatKey::OppNoteAlpha,
+                    0.0,
+                    1.0,
+                    0.05,
+                    2,
+                    "%",
+                ));
+                rows.push(SettingRow::toggle(
+                    "Show Rendered Notes",
+                    "If checked, shows how many notes are currently rendered on screen.",
+                    BoolKey::ShowRenderedNotes,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Botplay Watermark",
+                    "If checked, the BOTPLAY watermark appears while Botplay is active.",
+                    BoolKey::BotplayWatermark,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Botplay Text Fading",
+                    "If checked, the BOTPLAY watermark fades in and out.",
+                    BoolKey::BotplayTextFade,
+                ));
+                rows.push(SettingRow::toggle(
                     "Disable Note RGB",
                     "Disables RGB recoloring for notes and note splashes. Sustain holds keep their original colors.",
                     BoolKey::DisableNoteRGB,
@@ -889,7 +964,17 @@ impl OptionsMenu {
                     "Time Bar:",
                     "Choose what the Time Bar displays.",
                     StringKey::TimeBarType,
-                    &["Time Left", "Time Elapsed", "Song Name", "Disabled"],
+                    &[
+                        "Time Left",
+                        "Time Elapsed",
+                        "Song Name",
+                        "Modern Time",
+                        "Song Name + Time",
+                        "Time Left (No Bar)",
+                        "Time Elapsed (No Bar)",
+                        "Modern Time (No Bar)",
+                        "Disabled",
+                    ],
                 ));
                 rows.push(SettingRow::toggle(
                     "Flashing Lights",
@@ -917,14 +1002,38 @@ impl OptionsMenu {
                     "%",
                 ));
                 rows.push(SettingRow::toggle(
+                    "Health Tweening",
+                    "If checked, the health bar adjusts smoothly instead of instantly.",
+                    BoolKey::SmoothHealth,
+                ));
+                rows.push(SettingRow::toggle(
                     "FPS Counter",
                     "If unchecked, hides the FPS counter.",
                     BoolKey::ShowFps,
+                ));
+                rows.push(SettingRow::int(
+                    "FPS Update Frequency",
+                    "How many frames the FPS counter waits before refreshing. 1 updates every frame.",
+                    IntKey::FpsRate,
+                    1,
+                    1000,
+                    1,
+                    " frames",
                 ));
                 rows.push(SettingRow::toggle(
                     "Memory Counter",
                     "If unchecked, hides the memory used by Rust Engine.",
                     BoolKey::ShowMemory,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Show Peak RAM",
+                    "If checked, the memory counter also shows the highest RAM usage this session.",
+                    BoolKey::ShowMaxRam,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Show Debug Info",
+                    "If checked, the performance overlay also shows frame time and screen size.",
+                    BoolKey::DebugInfo,
                 ));
                 rows.push(SettingRow::choice(
                     "Pause Music:",
@@ -1311,11 +1420,24 @@ impl OptionsMenu {
             BoolKey::CacheOnGpu => self.data.cacheOnGPU,
             BoolKey::HideHud => self.data.hideHud,
             BoolKey::DisableNoteRGB => self.data.disableNoteRGB,
+            BoolKey::NoteSplashes => self.data.noteSplashes,
+            BoolKey::OppNoteSplashes => self.data.oppNoteSplashes,
+            BoolKey::ShowNps => self.data.showNPS,
+            BoolKey::ShowCombo => self.data.showCombo,
+            BoolKey::ShowComboNumbers => self.data.showComboNum,
+            BoolKey::ShowRatings => self.data.showRating,
+            BoolKey::ShowNotes => self.data.showNotes,
+            BoolKey::ShowRenderedNotes => self.data.showRenderedNotes,
+            BoolKey::BotplayWatermark => self.data.botplayWatermark,
+            BoolKey::BotplayTextFade => self.data.botTxtFade,
             BoolKey::Flashing => self.data.flashing,
             BoolKey::CameraZooms => self.data.camZooms,
             BoolKey::ScoreZoom => self.data.scoreZoom,
             BoolKey::ShowFps => self.data.showFPS,
             BoolKey::ShowMemory => self.data.showMemory,
+            BoolKey::ShowMaxRam => self.data.showMaxRam,
+            BoolKey::DebugInfo => self.data.debugInfo,
+            BoolKey::SmoothHealth => self.data.smoothHealth,
             BoolKey::UnlimitedFps => self.data.unlimitedFPS,
             BoolKey::ComboStacking => self.data.comboStacking,
             BoolKey::DownScroll => self.data.downScroll,
@@ -1346,11 +1468,24 @@ impl OptionsMenu {
             BoolKey::CacheOnGpu => self.data.cacheOnGPU = value,
             BoolKey::HideHud => self.data.hideHud = value,
             BoolKey::DisableNoteRGB => self.data.disableNoteRGB = value,
+            BoolKey::NoteSplashes => self.data.noteSplashes = value,
+            BoolKey::OppNoteSplashes => self.data.oppNoteSplashes = value,
+            BoolKey::ShowNps => self.data.showNPS = value,
+            BoolKey::ShowCombo => self.data.showCombo = value,
+            BoolKey::ShowComboNumbers => self.data.showComboNum = value,
+            BoolKey::ShowRatings => self.data.showRating = value,
+            BoolKey::ShowNotes => self.data.showNotes = value,
+            BoolKey::ShowRenderedNotes => self.data.showRenderedNotes = value,
+            BoolKey::BotplayWatermark => self.data.botplayWatermark = value,
+            BoolKey::BotplayTextFade => self.data.botTxtFade = value,
             BoolKey::Flashing => self.data.flashing = value,
             BoolKey::CameraZooms => self.data.camZooms = value,
             BoolKey::ScoreZoom => self.data.scoreZoom = value,
             BoolKey::ShowFps => self.data.showFPS = value,
             BoolKey::ShowMemory => self.data.showMemory = value,
+            BoolKey::ShowMaxRam => self.data.showMaxRam = value,
+            BoolKey::DebugInfo => self.data.debugInfo = value,
+            BoolKey::SmoothHealth => self.data.smoothHealth = value,
             BoolKey::UnlimitedFps => self.data.unlimitedFPS = value,
             BoolKey::ComboStacking => self.data.comboStacking = value,
             BoolKey::DownScroll => self.data.downScroll = value,
@@ -1390,6 +1525,7 @@ impl OptionsMenu {
         match key {
             FloatKey::SplashAlpha => self.data.splashAlpha,
             FloatKey::HealthBarAlpha => self.data.healthBarAlpha,
+            FloatKey::OppNoteAlpha => self.data.oppNoteAlpha,
             FloatKey::HitsoundVolume => self.data.hitsoundVolume,
             #[cfg(feature = "mobile-controls")]
             FloatKey::MobileHitboxAlpha => self.data.hitboxalpha,
@@ -1410,6 +1546,7 @@ impl OptionsMenu {
         match key {
             FloatKey::SplashAlpha => self.data.splashAlpha = value,
             FloatKey::HealthBarAlpha => self.data.healthBarAlpha = value,
+            FloatKey::OppNoteAlpha => self.data.oppNoteAlpha = value.clamp(0.0, 1.0),
             FloatKey::HitsoundVolume => self.data.hitsoundVolume = value,
             #[cfg(feature = "mobile-controls")]
             FloatKey::MobileHitboxAlpha => self.data.hitboxalpha = value,
@@ -1429,6 +1566,7 @@ impl OptionsMenu {
     fn read_int(&self, key: IntKey) -> i32 {
         match key {
             IntKey::Framerate => self.data.framerate,
+            IntKey::FpsRate => self.data.fpsRate,
             #[cfg(feature = "mobile-controls")]
             IntKey::MobileControlsMode => self.data.mobileControlsMode as i32,
             IntKey::RatingOffset => self.data.ratingOffset.round() as i32,
@@ -1442,6 +1580,7 @@ impl OptionsMenu {
     fn write_int(&mut self, key: IntKey, value: i32) {
         match key {
             IntKey::Framerate => self.data.framerate = value,
+            IntKey::FpsRate => self.data.fpsRate = value.clamp(1, 1000),
             #[cfg(feature = "mobile-controls")]
             IntKey::MobileControlsMode => self.data.mobileControlsMode = value.clamp(0, 5) as u8,
             IntKey::RatingOffset => self.data.ratingOffset = value as f32,
@@ -1744,11 +1883,24 @@ impl OptionsMenu {
             BoolKey::CacheOnGpu => data.cacheOnGPU,
             BoolKey::HideHud => data.hideHud,
             BoolKey::DisableNoteRGB => data.disableNoteRGB,
+            BoolKey::NoteSplashes => data.noteSplashes,
+            BoolKey::OppNoteSplashes => data.oppNoteSplashes,
+            BoolKey::ShowNps => data.showNPS,
+            BoolKey::ShowCombo => data.showCombo,
+            BoolKey::ShowComboNumbers => data.showComboNum,
+            BoolKey::ShowRatings => data.showRating,
+            BoolKey::ShowNotes => data.showNotes,
+            BoolKey::ShowRenderedNotes => data.showRenderedNotes,
+            BoolKey::BotplayWatermark => data.botplayWatermark,
+            BoolKey::BotplayTextFade => data.botTxtFade,
             BoolKey::Flashing => data.flashing,
             BoolKey::CameraZooms => data.camZooms,
             BoolKey::ScoreZoom => data.scoreZoom,
             BoolKey::ShowFps => data.showFPS,
             BoolKey::ShowMemory => data.showMemory,
+            BoolKey::ShowMaxRam => data.showMaxRam,
+            BoolKey::DebugInfo => data.debugInfo,
+            BoolKey::SmoothHealth => data.smoothHealth,
             BoolKey::UnlimitedFps => data.unlimitedFPS,
             BoolKey::ComboStacking => data.comboStacking,
             BoolKey::DownScroll => data.downScroll,
@@ -1775,6 +1927,7 @@ impl OptionsMenu {
         match key {
             FloatKey::SplashAlpha => data.splashAlpha,
             FloatKey::HealthBarAlpha => data.healthBarAlpha,
+            FloatKey::OppNoteAlpha => data.oppNoteAlpha,
             FloatKey::HitsoundVolume => data.hitsoundVolume,
             #[cfg(feature = "mobile-controls")]
             FloatKey::MobileHitboxAlpha => data.hitboxalpha,
@@ -1794,6 +1947,7 @@ impl OptionsMenu {
     fn default_int(data: &ClientPrefsData, key: IntKey) -> i32 {
         match key {
             IntKey::Framerate => data.framerate,
+            IntKey::FpsRate => data.fpsRate,
             #[cfg(feature = "mobile-controls")]
             IntKey::MobileControlsMode => data.mobileControlsMode as i32,
             IntKey::RatingOffset => data.ratingOffset.round() as i32,
@@ -3837,6 +3991,62 @@ mod tests {
         assert!(source.contains("\"FPS Counter\""));
         assert!(source.contains("\"Memory Counter\""));
         assert!(source.contains("BoolKey::ShowMemory"));
+    }
+
+    #[test]
+    fn visuals_and_ui_expose_the_js_engine_hud_toggles() {
+        let source = include_str!("options.rs");
+        for exact in [
+            "\"Note Splashes\"",
+            "\"Opponent Note Splashes\"",
+            "\"Show NPS\"",
+            "\"Show Combo\"",
+            "\"Show Combo Numbers\"",
+            "\"Show Ratings\"",
+            "\"Show Notes\"",
+            "\"Opponent Note Opacity\"",
+            "\"Show Rendered Notes\"",
+            "\"Botplay Watermark\"",
+            "\"Botplay Text Fading\"",
+            "\"Health Tweening\"",
+            "\"FPS Update Frequency\"",
+            "\"Show Peak RAM\"",
+            "\"Show Debug Info\"",
+        ] {
+            assert!(source.contains(exact), "missing {exact}");
+        }
+        for key in [
+            "BoolKey::NoteSplashes",
+            "BoolKey::OppNoteSplashes",
+            "BoolKey::ShowNps",
+            "BoolKey::ShowComboNumbers",
+            "BoolKey::ShowRatings",
+            "BoolKey::ShowNotes",
+            "BoolKey::ShowRenderedNotes",
+            "BoolKey::BotplayWatermark",
+            "BoolKey::BotplayTextFade",
+            "FloatKey::OppNoteAlpha",
+            "IntKey::FpsRate",
+            "BoolKey::ShowMaxRam",
+            "BoolKey::DebugInfo",
+            "BoolKey::SmoothHealth",
+        ] {
+            assert!(source.contains(key), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn time_bar_choices_include_modern_and_no_bar_modes() {
+        let source = include_str!("options.rs");
+        for choice in [
+            "\"Modern Time\"",
+            "\"Song Name + Time\"",
+            "\"Time Left (No Bar)\"",
+            "\"Time Elapsed (No Bar)\"",
+            "\"Modern Time (No Bar)\"",
+        ] {
+            assert!(source.contains(choice), "missing {choice}");
+        }
     }
 
     #[test]

@@ -1202,6 +1202,8 @@ pub struct OnlinePlayerScore {
 pub struct PlayState {
     // Core PlayState HUD and score variables from Psych Engine.
     pub health: f32,
+    /// Smoothed health used by the bar when Health Tweening is enabled.
+    displayedHealth: f32,
     pub healthGain: f32,
     pub combo: i32,
     pub songScore: i32,
@@ -1284,6 +1286,12 @@ pub struct PlayState {
     pub scoreTxt: HudText,
     pub timeTxt: HudText,
     pub botplayTxt: HudText,
+    botplaySine: f32,
+    /// Optional NPS / rendered-note counter controlled by Visuals and UI.
+    pub statsTxt: HudText,
+    npsWindow: Vec<f32>,
+    npsValue: f32,
+    renderedNotes: usize,
     pub comboGroup: Vec<HudPopup>,
     /// Cached judgement HUD textures, keyed by asset name. Botplay can hit
     /// many notes per frame, so reloading these PNGs per note caused lag.
@@ -1466,7 +1474,7 @@ impl PlayState {
         iconP3.visible = false;
         iconP4.visible = false;
 
-        let showTime = ClientPrefs.data.timeBarType != "Disabled";
+        let showTime = time_bar_shows_text(&ClientPrefs.data.timeBarType);
         let mut timeTxt = HudText::new(
             Self::STRUM_X + (CANVAS_WIDTH / 2.0) - 248.0,
             19.0,
@@ -1480,7 +1488,7 @@ impl PlayState {
         if ClientPrefs.data.downScroll {
             timeTxt.y = CANVAS_HEIGHT - 44.0;
         }
-        if ClientPrefs.data.timeBarType == "Song Name" {
+        if time_bar_shows_song_name(&ClientPrefs.data.timeBarType) {
             timeTxt.text = song_name.to_string();
             timeTxt.size = 24;
             timeTxt.y += 3.0;
@@ -1491,7 +1499,7 @@ impl PlayState {
         timeBar.bg_x = timeBar.x;
         timeBar.bg_y = timeBar.y;
         timeBar.alpha = 0.0;
-        timeBar.visible = showTime;
+        timeBar.visible = time_bar_shows_bar(&ClientPrefs.data.timeBarType);
 
         healthBar.x = (CANVAS_WIDTH - healthBar.width()) / 2.0;
         healthBar.y = CANVAS_HEIGHT
@@ -1518,8 +1526,14 @@ impl PlayState {
             32,
         );
 
+        let mut statsTxt = HudText::new(14.0, 180.0, 400.0, "", 18);
+        statsTxt.alignment = HudTextAlign::Left;
+        statsTxt.borderSize = 1.25;
+        statsTxt.visible = false;
+
         let mut state = Self {
             health: 1.0,
+            displayedHealth: 1.0,
             healthGain: 1.0,
             combo: 0,
             songScore: 0,
@@ -1593,6 +1607,11 @@ impl PlayState {
             scoreTxt,
             timeTxt,
             botplayTxt,
+            botplaySine: 0.0,
+            statsTxt,
+            npsWindow: Vec::new(),
+            npsValue: 0.0,
+            renderedNotes: 0,
             comboGroup: Vec::new(),
             popupTextures: HashMap::new(),
             scoreTxtTween: 0.0,
@@ -2252,7 +2271,7 @@ impl PlayState {
             height - 44.0
         } else {
             19.0
-        } + if self.ClientPrefs.data.timeBarType == "Song Name" {
+        } + if time_bar_shows_song_name(&self.ClientPrefs.data.timeBarType) {
             3.0
         } else {
             0.0
@@ -4470,12 +4489,17 @@ impl PlayState {
         self.scoreTxt.alpha = 1.0;
         self.botplayTxt.scale = 1.0;
         self.botplayTxt.alpha = 1.0;
+        self.botplaySine = 0.0;
+        self.npsWindow.clear();
+        self.npsValue = 0.0;
+        self.renderedNotes = 0;
         self.scoreTxtTween = 0.0;
 
         // Recalculate positions from the current client preferences, not from
         // transforms left behind by the previously loaded chart.
         self.resizeHud();
-        self.healthBar.updateValue(self.health);
+        self.displayedHealth = self.health;
+        self.healthBar.updateValue(self.displayedHealth);
         self.timeBar.updateValue(self.songPercent);
         self.updateIconsPosition();
     }
@@ -5651,6 +5675,9 @@ impl PlayState {
         self.instakillOnMiss = self.ClientPrefs.data.instakill;
         self.practiceMode = self.ClientPrefs.data.practice;
         self.cpuControlled = self.ClientPrefs.data.botplay;
+        self.showCombo = self.ClientPrefs.data.showCombo;
+        self.showComboNum = self.ClientPrefs.data.showComboNum;
+        self.showRating = self.ClientPrefs.data.showRating;
         self.scrollSpeedTween = None;
         self.songSpeed = psych_scroll_speed(
             self.chartSpeed,
@@ -5663,9 +5690,9 @@ impl PlayState {
         }
         self.healthBar.visible = !self.ClientPrefs.data.hideHud;
         self.healthBar.alpha = self.ClientPrefs.data.healthBarAlpha.clamp(0.0, 1.0);
-        self.timeBar.visible = self.ClientPrefs.data.timeBarType != "Disabled";
-        self.timeTxt.visible = self.ClientPrefs.data.timeBarType != "Disabled";
-        self.timeTxt.text = if self.ClientPrefs.data.timeBarType == "Song Name" {
+        self.timeBar.visible = time_bar_shows_bar(&self.ClientPrefs.data.timeBarType);
+        self.timeTxt.visible = time_bar_shows_text(&self.ClientPrefs.data.timeBarType);
+        self.timeTxt.text = if time_bar_shows_song_name(&self.ClientPrefs.data.timeBarType) {
             self.songName.clone()
         } else {
             self.timeTxt.text.clone()
@@ -5726,7 +5753,10 @@ impl PlayState {
 
         // Mirror PlayState.set_health(): update the bar and icon frames immediately.
         if self.iconsAnimations && self.healthBar.enabled {
-            self.healthBar.updateValue(self.health);
+            if !self.ClientPrefs.data.smoothHealth {
+                self.displayedHealth = self.health;
+            }
+            self.healthBar.updateValue(self.displayedHealth);
             self.update_health_icon_frames();
         }
     }
@@ -5756,7 +5786,10 @@ impl PlayState {
             self.practiceMode,
         );
 
-        self.healthBar.updateValue(self.health);
+        if !self.ClientPrefs.data.smoothHealth {
+            self.displayedHealth = self.health;
+        }
+        self.healthBar.updateValue(self.displayedHealth);
         self.update_health_icon_frames();
         self.RecalculateRating(true);
     }
@@ -6004,6 +6037,9 @@ impl PlayState {
 
         self.combo += 1;
         self.maxCombo = self.maxCombo.max(self.combo);
+        if sustainLength <= 0.0 {
+            self.npsWindow.push(self.songPosition);
+        }
         if opponent_play {
             self.iconP2.bump(1.15);
             self.iconP4.bump(1.15);
@@ -6209,8 +6245,16 @@ impl PlayState {
     }
 
     fn spawn_note_splash_with_style(&mut self, lane: usize, player: usize, electric: bool) {
+        if !self.ClientPrefs.data.noteSplashes {
+            return;
+        }
         let lane = lane.min(3);
         let player = player.min(1);
+        if player == automatic_strum_side(self.ClientPrefs.data.opponentplay)
+            && !self.ClientPrefs.data.oppNoteSplashes
+        {
+            return;
+        }
         if is_hidden_opponent_effect(
             self.onlineMultiplayer,
             self.ClientPrefs.data.opponentStrums,
@@ -7820,7 +7864,8 @@ impl PlayState {
                     self.healthBar.setBounds(min, max);
                     self.healthBar.barWidth = width;
                     self.healthBar.updateBar();
-                    self.healthBar.updateValue(self.health);
+                    self.displayedHealth = self.health;
+                    self.healthBar.updateValue(self.displayedHealth);
                 }
                 LuaRustCommand::PlaceHudSpriteAfterHealthBar { tag } => {
                     if !self.luaHudAfterHealthBar.contains(&tag) {
@@ -8214,18 +8259,23 @@ impl PlayState {
             strum.draw(texture, pixelTexture, atlas, isPixelStage);
         }
 
-        let visible_notes = visible_note_range(
-            &self.notes,
-            self.notesCanUseTimeCulling,
-            songPosition,
-            self.songSpeed,
-            downScroll,
-            strumY,
-            self.camera.hudShakeOffset.y + self.camera.scriptHudOffset.y,
-            self.camera.hudZoom,
-            self.camera.hudAngle,
-            self.maxNoteSustainLength,
-        );
+        let visible_notes = if self.ClientPrefs.data.showNotes {
+            visible_note_range(
+                &self.notes,
+                self.notesCanUseTimeCulling,
+                songPosition,
+                self.songSpeed,
+                downScroll,
+                strumY,
+                self.camera.hudShakeOffset.y + self.camera.scriptHudOffset.y,
+                self.camera.hudZoom,
+                self.camera.hudAngle,
+                self.maxNoteSustainLength,
+            )
+        } else {
+            0..0
+        };
+        let mut rendered_notes = 0usize;
         for note in &self.notes[visible_notes] {
             if note.missed {
                 continue;
@@ -8237,6 +8287,7 @@ impl PlayState {
                 online_multiplayer,
                 note_side,
                 automatic_side,
+                self.ClientPrefs.data.oppNoteAlpha,
             );
             if side_alpha <= 0.0 {
                 continue;
@@ -8302,8 +8353,10 @@ impl PlayState {
                     strumY,
                     side_alpha,
                 );
+                rendered_notes += 1;
             }
         }
+        self.renderedNotes = rendered_notes;
 
         // FunkinCrew Strumline uses zIndex 40 for hold covers: above note
         // heads/trails, but below note splashes (zIndex 50).
@@ -8315,6 +8368,7 @@ impl PlayState {
                     online_multiplayer,
                     cover.player,
                     automatic_side,
+                    self.ClientPrefs.data.oppNoteAlpha,
                 );
                 if side_alpha <= 0.0 {
                     continue;
@@ -8351,6 +8405,7 @@ impl PlayState {
                 online_multiplayer,
                 splash.player,
                 automatic_side,
+                self.ClientPrefs.data.oppNoteAlpha,
             );
             if side_alpha <= 0.0 {
                 continue;
@@ -8435,6 +8490,9 @@ impl PlayState {
         self.countdownLastStep = -1;
         self.paused = false;
         self.songPosition = 0.0;
+        self.npsWindow.clear();
+        self.npsValue = 0.0;
+        self.renderedNotes = 0;
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -8469,7 +8527,10 @@ impl PlayState {
         self.health = (value * 100_000.0).round() / 100_000.0;
 
         if self.iconsAnimations && self.healthBar.enabled {
-            self.healthBar.updateValue(self.health);
+            if !self.ClientPrefs.data.smoothHealth {
+                self.displayedHealth = self.health;
+            }
+            self.healthBar.updateValue(self.displayedHealth);
             self.update_health_icon_frames();
         }
 
@@ -8782,11 +8843,12 @@ impl PlayState {
     pub fn resizeHud(&mut self) {
         let width = CANVAS_WIDTH;
         let height = CANVAS_HEIGHT;
-        let showTime = self.ClientPrefs.data.timeBarType != "Disabled";
+        let showTime = time_bar_shows_text(&self.ClientPrefs.data.timeBarType);
+        let showBar = time_bar_shows_bar(&self.ClientPrefs.data.timeBarType);
 
         self.updateTime = showTime;
         self.timeTxt.visible = showTime;
-        self.timeBar.visible = showTime;
+        self.timeBar.visible = showBar;
         let time_txt_base_x = Self::STRUM_X + (width / 2.0) - 248.0;
         let time_txt_base_y = if self.ClientPrefs.data.downScroll {
             height - 44.0
@@ -8798,14 +8860,14 @@ impl PlayState {
         self.timeTxt.y = time_txt_base_y + self.luaTimeTxtOffset.y;
 
         self.timeTxt.size = if self.isPixelStage { 28 } else { 32 };
-        if self.ClientPrefs.data.timeBarType == "Song Name" {
+        if time_bar_shows_song_name(&self.ClientPrefs.data.timeBarType) {
             self.timeTxt.text = self.songName.clone();
             self.timeTxt.size = 24;
             self.timeTxt.y += 3.0;
         }
         self.timeBar.x = (width - self.timeBar.width()) / 2.0 + self.luaTimeBarOffset.x;
         self.timeBar.y = time_txt_base_y
-            + (if self.ClientPrefs.data.timeBarType == "Song Name" {
+            + (if time_bar_shows_song_name(&self.ClientPrefs.data.timeBarType) {
                 3.0
             } else {
                 0.0
@@ -8849,7 +8911,7 @@ impl PlayState {
 
         self.botplayTxt.x = 400.0;
         self.botplayTxt.width = (width - 800.0).max(0.0);
-        self.botplayTxt.visible = self.cpuControlled;
+        self.botplayTxt.visible = self.cpuControlled && self.ClientPrefs.data.botplayWatermark;
         self.botplayTxt.y = if self.mobileHudLayout {
             if self.ClientPrefs.data.downScroll {
                 self.timeBar.y - 78.0
@@ -8874,19 +8936,57 @@ impl PlayState {
                 0.0
             };
 
-            let songCalc = if self.ClientPrefs.data.timeBarType == "Time Elapsed" {
-                curTime
-            } else {
-                self.songLength - curTime
-            };
-
             if self.ClientPrefs.data.timeBarType != "Song Name" {
-                self.timeTxt.text = formatTime((songCalc / 1000.0).floor().max(0.0) as u32);
+                self.timeTxt.text = time_bar_text(
+                    &self.ClientPrefs.data.timeBarType,
+                    &self.songName,
+                    curTime,
+                    self.songLength,
+                );
             }
         }
 
         self.timeBar.updateValue(self.songPercent);
-        self.healthBar.updateValue(self.health);
+        if self.ClientPrefs.data.smoothHealth {
+            self.displayedHealth = smooth_health_step(
+                self.displayedHealth,
+                self.health,
+                self.ClientPrefs.data.framerate,
+            );
+        } else {
+            self.displayedHealth = self.health;
+        }
+        self.healthBar.updateValue(self.displayedHealth);
+
+        if !self.paused {
+            let cutoff = self.songPosition - 1000.0;
+            self.npsWindow.retain(|hit| *hit > cutoff);
+            self.npsValue = self.npsWindow.len() as f32;
+        }
+
+        let mut stats = String::new();
+        if self.ClientPrefs.data.showNPS {
+            stats.push_str(&format!("NPS: {:.1}", self.npsValue));
+        }
+        if self.ClientPrefs.data.showRenderedNotes {
+            if !stats.is_empty() {
+                stats.push('\n');
+            }
+            stats.push_str(&format!("Notes: {}", self.renderedNotes));
+        }
+        self.statsTxt.text = stats;
+        self.statsTxt.visible = !self.ClientPrefs.data.hideHud && !self.statsTxt.text.is_empty();
+
+        if self.botplayTxt.visible {
+            if self.ClientPrefs.data.botTxtFade {
+                self.botplaySine += 180.0 * elapsed;
+                let wave =
+                    (std::f32::consts::PI * self.botplaySine / 180.0 * self.playbackRate).sin();
+                self.botplayTxt.alpha = (1.0 - wave).clamp(0.0, 1.0);
+            } else {
+                self.botplayTxt.alpha = 1.0;
+            }
+        }
 
         self.update_health_icon_frames();
 
@@ -8984,6 +9084,7 @@ impl PlayState {
         self.timeBar.draw();
         self.timeTxt.draw(self.selectedFont());
         self.botplayTxt.draw(self.selectedFont());
+        self.statsTxt.draw(self.selectedFont());
 
         for text in &self.luaTexts {
             let in_custom_substate = self
@@ -9240,6 +9341,7 @@ fn opponent_side_alpha(
     online_multiplayer: bool,
     side: usize,
     automatic_side: usize,
+    opponent_alpha: f32,
 ) -> f32 {
     if online_multiplayer || side != automatic_side {
         return 1.0;
@@ -9247,7 +9349,7 @@ fn opponent_side_alpha(
     if !opponent_strums {
         0.0
     } else if middle_scroll {
-        0.35
+        opponent_alpha.clamp(0.0, 1.0)
     } else {
         1.0
     }
@@ -9485,6 +9587,45 @@ fn formatMoney(value: f32) -> String {
     }
 }
 
+fn time_bar_shows_text(kind: &str) -> bool {
+    kind != "Disabled"
+}
+
+fn time_bar_shows_bar(kind: &str) -> bool {
+    time_bar_shows_text(kind) && !kind.ends_with("(No Bar)")
+}
+
+fn time_bar_shows_song_name(kind: &str) -> bool {
+    matches!(kind, "Song Name" | "Song Name + Time")
+}
+
+fn format_time_ms(milliseconds: f32) -> String {
+    formatTime((milliseconds / 1000.0).floor().max(0.0) as u32)
+}
+
+fn smooth_health_step(current: f32, target: f32, framerate: i32) -> f32 {
+    let rate = framerate.clamp(60, 240) as f32 / 60.0;
+    let t = (0.1 / rate).clamp(0.0, 1.0);
+    current + (target - current) * t
+}
+
+fn time_bar_text(kind: &str, song_name: &str, elapsed_ms: f32, total_ms: f32) -> String {
+    match kind {
+        "Time Left" | "Time Left (No Bar)" => format_time_ms((total_ms - elapsed_ms).max(0.0)),
+        "Time Elapsed" | "Time Elapsed (No Bar)" => format_time_ms(elapsed_ms),
+        "Song Name" => song_name.to_string(),
+        "Song Name + Time" => format!("{}  {}", song_name, format_time_ms(elapsed_ms)),
+        "Modern Time" | "Modern Time (No Bar)" => {
+            format!(
+                "{} / {}",
+                format_time_ms(elapsed_ms),
+                format_time_ms(total_ms)
+            )
+        }
+        _ => format_time_ms((total_ms - elapsed_ms).max(0.0)),
+    }
+}
+
 fn formatTime(seconds: u32) -> String {
     let minutes = seconds / 60;
     let remaining = seconds % 60;
@@ -9501,8 +9642,9 @@ mod tests {
         psych_health_after_hit, psych_health_after_miss, psych_health_icon_beat_rotation,
         psych_health_icon_frames, psych_note_strum_side, psych_scroll_speed,
         psych_step_at_position, ratingNameForPercent, resolve_lua_tween_target,
-        set_bar_background_script_property, set_bar_script_property, translate_psych_shader_source,
-        trim_receptor_effects, visible_note_range,
+        set_bar_background_script_property, set_bar_script_property, smooth_health_step,
+        time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text, time_bar_text,
+        translate_psych_shader_source, trim_receptor_effects, visible_note_range,
     };
     use crate::backend::BpmChange;
     use crate::backend::song::ChartNote;
@@ -9896,13 +10038,65 @@ mod tests {
     fn middlescroll_dimms_only_the_automatic_receptor_side() {
         assert_eq!(automatic_strum_side(false), 0);
         assert_eq!(automatic_strum_side(true), 1);
-        assert!((opponent_side_alpha(true, true, false, 0, 0) - 0.35).abs() < 0.0001);
-        assert_eq!(opponent_side_alpha(true, true, false, 1, 0), 1.0);
-        assert_eq!(opponent_side_alpha(false, true, false, 0, 0), 1.0);
-        assert_eq!(opponent_side_alpha(true, false, false, 0, 0), 0.0);
-        assert!((opponent_side_alpha(true, true, false, 1, 1) - 0.35).abs() < 0.0001);
+        assert!((opponent_side_alpha(true, true, false, 0, 0, 0.35) - 0.35).abs() < 0.0001);
+        assert_eq!(opponent_side_alpha(true, true, false, 1, 0, 0.35), 1.0);
+        assert_eq!(opponent_side_alpha(false, true, false, 0, 0, 0.35), 1.0);
+        assert_eq!(opponent_side_alpha(true, false, false, 0, 0, 0.35), 0.0);
+        assert!((opponent_side_alpha(true, true, false, 1, 1, 0.35) - 0.35).abs() < 0.0001);
+        // The Visuals and UI slider overrides the dimming amount.
+        assert!((opponent_side_alpha(true, true, false, 0, 0, 0.8) - 0.8).abs() < 0.0001);
         // Online keeps its previous full-opacity layout.
-        assert_eq!(opponent_side_alpha(true, true, true, 0, 0), 1.0);
+        assert_eq!(opponent_side_alpha(true, true, true, 0, 0, 0.35), 1.0);
+    }
+
+    #[test]
+    fn health_tweening_moves_a_fraction_of_the_remaining_distance() {
+        assert!((smooth_health_step(1.0, 0.5, 60) - 0.95).abs() < 0.0001);
+        assert!((smooth_health_step(1.0, 0.5, 120) - 0.975).abs() < 0.0001);
+        assert!((smooth_health_step(1.0, 0.5, 240) - 0.9875).abs() < 0.0001);
+        assert_eq!(smooth_health_step(0.5, 0.5, 60), 0.5);
+    }
+
+    #[test]
+    fn time_bar_modes_match_psych_visibility_and_text() {
+        assert!(time_bar_shows_text("Time Left"));
+        assert!(time_bar_shows_text("Time Left (No Bar)"));
+        assert!(!time_bar_shows_text("Disabled"));
+
+        assert!(time_bar_shows_bar("Time Left"));
+        assert!(!time_bar_shows_bar("Time Left (No Bar)"));
+        assert!(!time_bar_shows_bar("Time Elapsed (No Bar)"));
+        assert!(!time_bar_shows_bar("Modern Time (No Bar)"));
+        assert!(!time_bar_shows_bar("Disabled"));
+
+        assert!(time_bar_shows_song_name("Song Name"));
+        assert!(time_bar_shows_song_name("Song Name + Time"));
+        assert!(!time_bar_shows_song_name("Time Left"));
+
+        assert_eq!(
+            time_bar_text("Time Left", "Bopeebo", 30_000.0, 120_000.0),
+            "01:30"
+        );
+        assert_eq!(
+            time_bar_text("Time Elapsed", "Bopeebo", 30_000.0, 120_000.0),
+            "00:30"
+        );
+        assert_eq!(
+            time_bar_text("Song Name", "Bopeebo", 30_000.0, 120_000.0),
+            "Bopeebo"
+        );
+        assert_eq!(
+            time_bar_text("Song Name + Time", "Bopeebo", 30_000.0, 120_000.0),
+            "Bopeebo  00:30"
+        );
+        assert_eq!(
+            time_bar_text("Modern Time", "Bopeebo", 30_000.0, 120_000.0),
+            "00:30 / 02:00"
+        );
+        assert_eq!(
+            time_bar_text("Modern Time (No Bar)", "Bopeebo", 30_000.0, 120_000.0),
+            "00:30 / 02:00"
+        );
     }
 
     #[test]

@@ -146,9 +146,14 @@ static PERFORMANCE_FRAME_LIMIT_FPS: AtomicU32 = AtomicU32::new(60);
 static FRAME_PACING_CLOCK: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static PERFORMANCE_SHOW_FPS: AtomicBool = AtomicBool::new(false);
 static PERFORMANCE_SHOW_MEMORY: AtomicBool = AtomicBool::new(false);
+static PERFORMANCE_SHOW_MAX_MEMORY: AtomicBool = AtomicBool::new(false);
+static PERFORMANCE_SHOW_DEBUG: AtomicBool = AtomicBool::new(false);
 static PERFORMANCE_HAS_MEMORY: AtomicBool = AtomicBool::new(false);
 static PERFORMANCE_FPS: AtomicU32 = AtomicU32::new(0);
+static PERFORMANCE_FPS_RATE: AtomicU32 = AtomicU32::new(1);
+static PERFORMANCE_FRAME_MS_BITS: AtomicU32 = AtomicU32::new(0);
 static PERFORMANCE_MEMORY_BYTES: AtomicU64 = AtomicU64::new(0);
+static PERFORMANCE_PEAK_MEMORY_BYTES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn pace_frame() {
     let fps_limit = PERFORMANCE_FRAME_LIMIT_FPS.load(Ordering::Relaxed);
@@ -189,11 +194,13 @@ pub(crate) fn pace_frame() {
 pub(crate) fn draw_performance_overlay_global() {
     let show_fps = PERFORMANCE_SHOW_FPS.load(Ordering::Relaxed);
     let show_memory = PERFORMANCE_SHOW_MEMORY.load(Ordering::Relaxed);
-    if !show_fps && !show_memory {
+    let show_peak = PERFORMANCE_SHOW_MAX_MEMORY.load(Ordering::Relaxed);
+    let show_debug = PERFORMANCE_SHOW_DEBUG.load(Ordering::Relaxed);
+    if !show_fps && !show_memory && !show_debug {
         return;
     }
 
-    let mut lines = Vec::with_capacity(2);
+    let mut lines = Vec::with_capacity(5);
     if show_fps {
         lines.push(format!("FPS: {}", PERFORMANCE_FPS.load(Ordering::Relaxed)));
     }
@@ -206,7 +213,26 @@ pub(crate) fn draw_performance_overlay_global() {
         } else {
             "--".to_string()
         };
-        lines.push(format!("RAM: {memory}"));
+        if show_peak {
+            let peak = PERFORMANCE_PEAK_MEMORY_BYTES.load(Ordering::Relaxed);
+            let peak = if peak > 0 {
+                format!("{:.1} MB", peak as f64 / (1024.0 * 1024.0))
+            } else {
+                "--".to_string()
+            };
+            lines.push(format!("RAM: {memory} (peak {peak})"));
+        } else {
+            lines.push(format!("RAM: {memory}"));
+        }
+    }
+    if show_debug {
+        let frame_ms = f32::from_bits(PERFORMANCE_FRAME_MS_BITS.load(Ordering::Relaxed));
+        lines.push(format!("Frame: {frame_ms:.2} ms"));
+        lines.push(format!(
+            "Screen: {}x{}",
+            screen_width().round() as i32,
+            screen_height().round() as i32
+        ));
     }
 
     let font_size = 18;
@@ -250,12 +276,17 @@ pub(crate) fn draw_performance_overlay_global() {
 #[derive(Default)]
 struct PerformanceOverlay {
     fps_smoothed: f32,
+    displayed_fps: u32,
+    fps_frame_counter: u32,
     memory_refresh: f32,
     memory_bytes: Option<u64>,
+    peak_memory_bytes: u64,
+    frame_ms: f32,
 }
 
 impl PerformanceOverlay {
     fn update(&mut self, elapsed: f32) {
+        self.frame_ms = elapsed.max(0.0) * 1000.0;
         let current_fps = get_fps() as f32;
         if current_fps > 0.0 {
             if self.fps_smoothed <= 0.0 {
@@ -266,9 +297,19 @@ impl PerformanceOverlay {
             }
         }
 
+        let fps_rate = PERFORMANCE_FPS_RATE.load(Ordering::Relaxed).max(1);
+        self.fps_frame_counter = self.fps_frame_counter.saturating_add(1);
+        if self.fps_frame_counter >= fps_rate {
+            self.fps_frame_counter = 0;
+            self.displayed_fps = self.fps_smoothed.round() as u32;
+        }
+
         self.memory_refresh -= elapsed.max(0.0);
         if self.memory_refresh <= 0.0 {
             self.memory_bytes = process_memory_bytes();
+            if let Some(bytes) = self.memory_bytes {
+                self.peak_memory_bytes = self.peak_memory_bytes.max(bytes);
+            }
             self.memory_refresh = 0.5;
         }
     }
@@ -282,13 +323,18 @@ impl PerformanceOverlay {
         PERFORMANCE_FRAME_LIMIT_FPS.store(frame_limit, Ordering::Relaxed);
         PERFORMANCE_SHOW_FPS.store(prefs.showFPS, Ordering::Relaxed);
         PERFORMANCE_SHOW_MEMORY.store(prefs.showMemory, Ordering::Relaxed);
-        PERFORMANCE_FPS.store(self.fps_smoothed.round() as u32, Ordering::Relaxed);
+        PERFORMANCE_SHOW_MAX_MEMORY.store(prefs.showMaxRam, Ordering::Relaxed);
+        PERFORMANCE_SHOW_DEBUG.store(prefs.debugInfo, Ordering::Relaxed);
+        PERFORMANCE_FPS_RATE.store(prefs.fpsRate.clamp(1, 1000) as u32, Ordering::Relaxed);
+        PERFORMANCE_FPS.store(self.displayed_fps, Ordering::Relaxed);
+        PERFORMANCE_FRAME_MS_BITS.store(self.frame_ms.to_bits(), Ordering::Relaxed);
         if let Some(bytes) = self.memory_bytes {
             PERFORMANCE_MEMORY_BYTES.store(bytes, Ordering::Relaxed);
             PERFORMANCE_HAS_MEMORY.store(true, Ordering::Relaxed);
         } else {
             PERFORMANCE_HAS_MEMORY.store(false, Ordering::Relaxed);
         }
+        PERFORMANCE_PEAK_MEMORY_BYTES.store(self.peak_memory_bytes, Ordering::Relaxed);
         draw_performance_overlay_global();
     }
 }
