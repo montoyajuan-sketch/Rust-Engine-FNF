@@ -507,11 +507,11 @@ fn intro_cue(
     current: &[String],
 ) -> Option<(Vec<String>, f32)> {
     match beat {
-        2 => Some((vec!["Psych Engine by".to_string()], 40.0)),
+        2 => Some((vec!["Rust Engine by".to_string()], 40.0)),
         4 => {
             let mut lines = current.to_vec();
-            lines.push("Shadow Mario".to_string());
-            lines.push("Riveren".to_string());
+            lines.push("ChatGPT".to_string());
+            lines.push("DeepSeek".to_string());
             Some((lines, 40.0))
         }
         5 => Some((Vec::new(), 0.0)),
@@ -1240,6 +1240,24 @@ mod tests {
     #[test]
     fn title_intro_starts_after_three_seconds() {
         assert_eq!(TITLE_INTRO_DELAY, 3.0);
+    }
+
+    #[test]
+    fn title_intro_credits_rust_engine_chatgpt_and_deepseek() {
+        let wacky = ("dancin".to_string(), "forever".to_string());
+        let (lines, offset) = intro_cue(2, &wacky, &[]).expect("beat 2 must show the engine");
+        assert_eq!(lines, vec!["Rust Engine by".to_string()]);
+        assert_eq!(offset, 40.0);
+
+        let (lines, _) = intro_cue(4, &wacky, &lines).expect("beat 4 must add the credits");
+        assert_eq!(
+            lines,
+            vec![
+                "Rust Engine by".to_string(),
+                "ChatGPT".to_string(),
+                "DeepSeek".to_string()
+            ]
+        );
     }
 
     #[test]
