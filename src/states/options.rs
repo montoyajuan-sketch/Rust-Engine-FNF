@@ -4,6 +4,7 @@ use crate::backend::mod_support;
 
 use crate::canvas::{CANVAS_HEIGHT, CANVAS_WIDTH};
 use crate::objects::note_atlas::{AtlasFrame, NoteAtlas};
+use crate::objects::note_rgb;
 use crate::states::client_prefs::ClientPrefsData;
 use crate::states::input::ControlInputFrame;
 use crate::states::layout_editor::{LayoutEditor, LayoutItem};
@@ -566,6 +567,12 @@ impl CheckboxVisual {
     }
 }
 
+struct NotePreviewFrame {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
 pub struct OptionsMenu {
     pub data: ClientPrefsData,
     page: MenuPage,
@@ -604,6 +611,13 @@ pub struct OptionsMenu {
     note_color_hex_editing: bool,
     note_color_hex_buffer: String,
     note_color_hex_cursor: usize,
+    note_preview_skin: String,
+    note_preview_loaded: bool,
+    note_preview_frames: [Option<NotePreviewFrame>; 4],
+    note_preview_textures: [Option<Texture2D>; 4],
+    note_preview_palettes: [[[f32; 3]; 3]; 4],
+    note_preview_pixel_mode: bool,
+    note_preview_antialiasing: bool,
     #[cfg(feature = "mobile-controls")]
     mobileEditorRequested: bool,
 }
@@ -659,6 +673,7 @@ impl OptionsMenu {
             OptionsEntry::Main => MenuPage::Main,
             OptionsEntry::GameplayChangers => MenuPage::GameplayChangers,
         };
+        let antialiasing = data.antialiasing;
 
         let mut menu = Self {
             data,
@@ -698,6 +713,13 @@ impl OptionsMenu {
             note_color_hex_editing: false,
             note_color_hex_buffer: String::new(),
             note_color_hex_cursor: 0,
+            note_preview_skin: String::new(),
+            note_preview_loaded: false,
+            note_preview_frames: std::array::from_fn(|_| None),
+            note_preview_textures: std::array::from_fn(|_| None),
+            note_preview_palettes: [[[-1.0; 3]; 3]; 4],
+            note_preview_pixel_mode: false,
+            note_preview_antialiasing: antialiasing,
             #[cfg(feature = "mobile-controls")]
             mobileEditorRequested: false,
         };
@@ -2823,7 +2845,62 @@ impl OptionsMenu {
         self.play_cancel();
     }
 
+    /// Rebuilds the small lane previews whenever the selected note skin or the
+    /// active palette changes. Only the four note heads are baked, so dragging
+    /// a color keeps the editor responsive.
+    fn refresh_note_color_previews(&mut self) {
+        let skin = self.data.noteSkin.trim().to_string();
+        if !self.note_preview_loaded || self.note_preview_skin != skin {
+            self.note_preview_skin = skin.clone();
+            self.note_preview_frames = load_note_preview_frames(&skin);
+            self.note_preview_textures = std::array::from_fn(|_| None);
+            self.note_preview_palettes = [[[-1.0; 3]; 3]; 4];
+            self.note_preview_loaded = true;
+        }
+
+        let pixel_mode = self.note_color_pixel;
+        let antialiasing = self.data.antialiasing;
+        let filter = if antialiasing {
+            FilterMode::Linear
+        } else {
+            FilterMode::Nearest
+        };
+        for lane in 0..4 {
+            let Some(frame) = self.note_preview_frames[lane].as_ref() else {
+                self.note_preview_textures[lane] = None;
+                continue;
+            };
+            let palette = if pixel_mode {
+                self.data.arrowRGBPixel[lane]
+            } else {
+                self.data.arrowRGB[lane]
+            };
+            if self.note_preview_textures[lane].is_some()
+                && self.note_preview_palettes[lane] == palette
+                && self.note_preview_pixel_mode == pixel_mode
+                && self.note_preview_antialiasing == antialiasing
+            {
+                continue;
+            }
+
+            self.note_preview_palettes[lane] = palette;
+            let (Ok(width), Ok(height)) = (u16::try_from(frame.width), u16::try_from(frame.height))
+            else {
+                self.note_preview_textures[lane] = None;
+                continue;
+            };
+            let bytes =
+                note_rgb::recolor_rgba(&frame.pixels, frame.width, frame.height, &palette, 1);
+            let texture = Texture2D::from_rgba8(width, height, &bytes);
+            texture.set_filter(filter);
+            self.note_preview_textures[lane] = Some(texture);
+        }
+        self.note_preview_pixel_mode = pixel_mode;
+        self.note_preview_antialiasing = antialiasing;
+    }
+
     fn update_note_colors(&mut self, _elapsed: f32, mobile: ControlInputFrame) {
+        self.refresh_note_color_previews();
         if self.note_color_hex_editing {
             if mobile.back_pressed || mobile.shift_pressed || is_key_pressed(KeyCode::Escape) {
                 self.note_color_hex_editing = false;
@@ -3128,8 +3205,29 @@ impl OptionsMenu {
             } else {
                 self.data.arrowRGB[lane][0]
             };
-            let preview = Color::new(color_data[0], color_data[1], color_data[2], 1.0);
-            draw_note_arrow(x + 63.0, 399.0, 58.0, lane, preview);
+            if let Some(texture) = self.note_preview_textures[lane].as_ref() {
+                // Draw the current note skin's head, recolored with the same
+                // palette used during gameplay.
+                let max_size = 88.0;
+                let scale = (max_size / texture.width())
+                    .min(max_size / texture.height())
+                    .max(0.01);
+                let width = texture.width() * scale;
+                let height = texture.height() * scale;
+                draw_texture_ex(
+                    texture,
+                    x + (126.0 - width) * 0.5,
+                    399.0 - height * 0.5,
+                    WHITE,
+                    DrawTextureParams {
+                        dest_size: Some(vec2(width, height)),
+                        ..Default::default()
+                    },
+                );
+            } else {
+                let preview = Color::new(color_data[0], color_data[1], color_data[2], 1.0);
+                draw_note_arrow(x + 63.0, 399.0, 58.0, lane, preview);
+            }
             draw_text(lane_names[lane], x + 18.0, 466.0, 17.0, lane_colors[lane]);
         }
 
@@ -3511,6 +3609,75 @@ fn rgb_hex(rgb: [f32; 3]) -> String {
     )
 }
 
+/// Crops the four note heads out of the selected note skin once, so the color
+/// editor can recolor them without decoding the full atlas on every frame.
+fn load_note_preview_frames(skin: &str) -> [Option<NotePreviewFrame>; 4] {
+    let skin = skin.trim();
+    let skin_name = if skin.is_empty() || skin.eq_ignore_ascii_case("default") {
+        "NOTE_assets"
+    } else {
+        skin
+    };
+
+    let png_path = format!("assets/images/noteSkins/{skin_name}.png");
+    let png_path = if mod_support::resolve_asset_path(&png_path).is_file() {
+        png_path
+    } else {
+        "assets/images/noteSkins/NOTE_assets.png".to_string()
+    };
+    let xml_path = format!("assets/images/noteSkins/{skin_name}.xml");
+    let xml = mod_support::read_asset_text(&xml_path)
+        .or_else(|_| mod_support::read_asset_text("assets/images/noteSkins/NOTE_assets.xml"))
+        .ok();
+    let (Some(xml), Ok(encoded)) = (xml, mod_support::read_asset_bytes(&png_path)) else {
+        return std::array::from_fn(|_| None);
+    };
+    let Ok(decoded) = image::load_from_memory_with_format(&encoded, image::ImageFormat::Png) else {
+        return std::array::from_fn(|_| None);
+    };
+    crop_note_preview_frames(&xml, &decoded.to_rgba8())
+}
+
+/// Crops the four note heads from a Sparrow atlas. Kept apart from the file
+/// loading so the crop can be tested without the game assets.
+fn crop_note_preview_frames(xml: &str, image: &image::RgbaImage) -> [Option<NotePreviewFrame>; 4] {
+    let mut frames: [Option<NotePreviewFrame>; 4] = std::array::from_fn(|_| None);
+    let atlas = NoteAtlas::from_xml(xml);
+
+    for (lane, name) in ["purple", "blue", "green", "red"].iter().enumerate() {
+        let Some(frame) = atlas.frame(name, 0) else {
+            continue;
+        };
+        if frame.rotated {
+            continue;
+        }
+        let x = frame.source.x.round().max(0.0) as u32;
+        let y = frame.source.y.round().max(0.0) as u32;
+        let width = frame.source.w.round().max(0.0) as u32;
+        let height = frame.source.h.round().max(0.0) as u32;
+        if width == 0
+            || height == 0
+            || x.saturating_add(width) > image.width()
+            || y.saturating_add(height) > image.height()
+        {
+            continue;
+        }
+
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for py in y..y + height {
+            for px in x..x + width {
+                pixels.extend_from_slice(&image.get_pixel(px, py).0);
+            }
+        }
+        frames[lane] = Some(NotePreviewFrame {
+            width: width as usize,
+            height: height as usize,
+            pixels,
+        });
+    }
+    frames
+}
+
 fn draw_note_arrow(cx: f32, cy: f32, size: f32, lane: usize, color: Color) {
     let base = [
         vec2(-0.50, -0.18),
@@ -3626,8 +3793,8 @@ fn discover_splash_skins() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckboxVisual, discover_note_skins, discover_splash_skins, hsv_to_rgb,
-        note_skin_display_name, rgb_hex, rgb_to_hsv, stepped_float_value,
+        CheckboxVisual, crop_note_preview_frames, discover_note_skins, discover_splash_skins,
+        hsv_to_rgb, note_skin_display_name, rgb_hex, rgb_to_hsv, stepped_float_value,
     };
     use crate::objects::note_atlas::NoteAtlas;
 
@@ -3741,6 +3908,57 @@ mod tests {
         assert_eq!(note_skin_display_name("note_assets-MySkin"), "MySkin");
         assert_eq!(note_skin_display_name("Default"), "Default");
         assert_eq!(note_skin_display_name("NOTE_assets-"), "NOTE_assets-");
+    }
+
+    #[test]
+    fn note_color_editor_previews_crop_every_lane_from_the_atlas() {
+        let mut image = image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 0]));
+        let colors = [
+            image::Rgba([255, 0, 0, 255]),
+            image::Rgba([0, 255, 0, 255]),
+            image::Rgba([0, 0, 255, 255]),
+            image::Rgba([255, 255, 0, 255]),
+        ];
+        for (lane, color) in colors.iter().enumerate() {
+            for y in 0..2 {
+                for x in 0..2 {
+                    image.put_pixel(lane as u32 * 2 + x, y, *color);
+                }
+            }
+        }
+        let xml = r#"<TextureAtlas imagePath="notes.png">
+            <SubTexture name="purple0000" x="0" y="0" width="2" height="2"/>
+            <SubTexture name="blue0000" x="2" y="0" width="2" height="2"/>
+            <SubTexture name="green0000" x="4" y="0" width="2" height="2"/>
+            <SubTexture name="red0000" x="6" y="0" width="2" height="2"/>
+        </TextureAtlas>"#;
+
+        let frames = crop_note_preview_frames(xml, &image);
+        for (lane, frame) in frames.iter().enumerate() {
+            let frame = frame
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing note head for lane {lane}"));
+            assert_eq!((frame.width, frame.height), (2, 2));
+            assert_eq!(frame.pixels.len(), 16);
+            assert_eq!(&frame.pixels[..4], &colors[lane].0);
+            assert_eq!(&frame.pixels[12..], &colors[lane].0);
+        }
+    }
+
+    #[test]
+    fn note_color_editor_preview_crop_skips_rotated_and_out_of_bounds_frames() {
+        let image = image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]));
+        let xml = r#"<TextureAtlas imagePath="notes.png">
+            <SubTexture name="purple0000" x="0" y="0" width="2" height="2" rotated="true"/>
+            <SubTexture name="blue0000" x="3" y="0" width="2" height="2"/>
+            <SubTexture name="green0000" x="0" y="0" width="2" height="2"/>
+        </TextureAtlas>"#;
+
+        let frames = crop_note_preview_frames(xml, &image);
+        assert!(frames[0].is_none());
+        assert!(frames[1].is_none());
+        assert!(frames[2].is_some());
+        assert!(frames[3].is_none());
     }
 
     #[test]

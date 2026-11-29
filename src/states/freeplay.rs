@@ -1054,19 +1054,70 @@ impl FreeplayState {
     }
 
     fn draw_song_list(&self, editor: &LayoutEditor) {
+        // The modpack indicator is the first list entry. It shares the song
+        // spacing and stays fully opaque, but navigation only indexes songs.
+        let group_title = format!("< {} >", self.selected_modpack_name().to_uppercase());
+        let header_distance = -1.0 - self.lerp_selected;
+        let header_position = editor.point(
+            "freeplay.song_list",
+            vec2(50.0, 90.0),
+            vec2(
+                90.0 + header_distance * 20.0,
+                320.0 + header_distance * 1.3 * 120.0,
+            ),
+        );
+        let scale = editor.scale("freeplay.song_list");
+        if header_distance >= -4.0 {
+            if let (Some(alphabet_texture), Some(alphabet_atlas)) =
+                (self.alphabet_texture.as_ref(), self.alphabet_atlas.as_ref())
+            {
+                draw_psych_alphabet(
+                    alphabet_texture,
+                    alphabet_atlas,
+                    &group_title,
+                    header_position.x,
+                    header_position.y,
+                    1.0,
+                    scale,
+                );
+            } else {
+                draw_text_ex(
+                    &group_title,
+                    header_position.x,
+                    header_position.y,
+                    TextParams {
+                        font_size: (54.0 * scale) as u16,
+                        color: WHITE,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        if self.songs.is_empty() {
+            if let (Some(alphabet_texture), Some(alphabet_atlas)) =
+                (self.alphabet_texture.as_ref(), self.alphabet_atlas.as_ref())
+            {
+                draw_psych_alphabet(
+                    alphabet_texture,
+                    alphabet_atlas,
+                    "NO SONGS IN THIS MODPACK",
+                    140.0,
+                    320.0,
+                    0.75,
+                    0.75,
+                );
+            } else {
+                draw_text("NO SONGS IN THIS MODPACK", 390.0, 350.0, 28.0, WHITE);
+            }
+            return;
+        }
+
         let (Some(alphabet_texture), Some(alphabet_atlas)) =
             (self.alphabet_texture.as_ref(), self.alphabet_atlas.as_ref())
         else {
-            draw_text(
-                &format!("< {} >", self.selected_modpack_name().to_uppercase()),
-                420.0,
-                160.0,
-                28.0,
-                WHITE,
-            );
             if let Some(song) = self.selected_song() {
                 let p = editor.point("freeplay.song_list", vec2(50.0, 90.0), vec2(90.0, 320.0));
-                let scale = editor.scale("freeplay.song_list");
                 draw_text_ex(
                     &song.name,
                     p.x,
@@ -1077,37 +1128,9 @@ impl FreeplayState {
                         ..Default::default()
                     },
                 );
-            } else {
-                draw_text("NO SONGS IN THIS MODPACK", 390.0, 350.0, 28.0, WHITE);
             }
             return;
         };
-
-        let group_title = format!("< {} >", self.selected_modpack_name().to_uppercase());
-        let estimated_group_width = group_title.chars().count() as f32 * 28.0 * 0.62;
-        let group_x = ((CANVAS_WIDTH - estimated_group_width) * 0.5).max(0.0);
-        draw_psych_alphabet(
-            alphabet_texture,
-            alphabet_atlas,
-            &group_title,
-            group_x,
-            150.0,
-            0.72,
-            0.62,
-        );
-
-        if self.songs.is_empty() {
-            draw_psych_alphabet(
-                alphabet_texture,
-                alphabet_atlas,
-                "NO SONGS IN THIS MODPACK",
-                140.0,
-                320.0,
-                0.75,
-                0.75,
-            );
-            return;
-        }
 
         // Psych uses a draw distance of four, with a 20 px horizontal and
         // 156 px vertical offset per item around the selected song.
@@ -1121,7 +1144,6 @@ impl FreeplayState {
             let base_y = 320.0 + distance * 1.3 * 120.0;
             let position =
                 editor.point("freeplay.song_list", vec2(50.0, 90.0), vec2(base_x, base_y));
-            let scale = editor.scale("freeplay.song_list");
             let x = position.x;
             let y = position.y;
             let alpha = if index == self.selected { 1.0 } else { 0.6 };

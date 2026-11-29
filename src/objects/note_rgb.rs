@@ -52,7 +52,7 @@ pub fn load_recolored_textures(
 }
 
 /// Builds a recolored RGBA atlas without changing its dimensions or alpha.
-fn recolor_rgba(
+pub(crate) fn recolor_rgba(
     source: &[u8],
     width: usize,
     height: usize,
