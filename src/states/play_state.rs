@@ -5583,11 +5583,17 @@ impl PlayState {
         // Psych PlayState.reloadHealthBarColors() uses the current dad and
         // boyfriend Character.healthColorArray. HealthIcon uses each
         // Character.healthIcon, not the chart's character ID.
-        let (player_icon, player_color) = self
+        let (player_icon, player_color, player_character) = self
             .boyfriendCharacter
             .as_ref()
-            .map(|character| (character.health_icon.clone(), character.health_color))
-            .unwrap_or_else(|| ("face".to_string(), [161, 161, 161]));
+            .map(|character| {
+                (
+                    character.health_icon.clone(),
+                    character.health_color,
+                    character.name.clone(),
+                )
+            })
+            .unwrap_or_else(|| ("face".to_string(), [161, 161, 161], "face".to_string()));
         let (opponent_icon, opponent_color) = self
             .opponentCharacter
             .as_ref()
@@ -5595,7 +5601,8 @@ impl PlayState {
             .unwrap_or_else(|| ("face".to_string(), [161, 161, 161]));
         self.boyfriendHealthColorArray = player_color;
         self.dadHealthColorArray = opponent_color;
-        self.changeBoyfriendIcon(&player_icon).await;
+        self.changeBoyfriendIcon(&player_icon, &player_character)
+            .await;
         self.changeOpponentIcon(&opponent_icon).await;
         self.reloadHealthBarColors();
         if let Some(screen) = loading {
@@ -6626,7 +6633,7 @@ impl PlayState {
         match role {
             0 => {
                 self.boyfriendHealthColorArray = new_color;
-                self.changeBoyfriendIcon(&new_icon).await;
+                self.changeBoyfriendIcon(&new_icon, character_id).await;
             }
             1 => {
                 self.dadHealthColorArray = new_color;
@@ -9512,10 +9519,10 @@ impl PlayState {
         self.reloadHealthBarColors();
     }
 
-    pub async fn changeBoyfriendIcon(&mut self, character: &str) {
+    pub async fn changeBoyfriendIcon(&mut self, character: &str, character_id: &str) {
         // Psych only swaps icons for Boyfriend variants and keeps the
         // character icon when the selected style asset is not installed.
-        let icon = bf_icon_style_name(character, &self.ClientPrefs.data.bfIconStyle)
+        let icon = bf_icon_style_name(character_id, &self.ClientPrefs.data.bfIconStyle)
             .filter(|icon| HealthIcon::icon_asset_exists(icon))
             .unwrap_or(character);
         self.iconP1.changeIcon(icon).await;
