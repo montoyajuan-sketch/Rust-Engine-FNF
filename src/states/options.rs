@@ -15,13 +15,49 @@ use std::fs;
 const PSYCH_MENU_SPACING_X: f32 = 20.0;
 const PSYCH_MENU_SPACING_Y: f32 = 120.0 * 1.3;
 const PSYCH_MENU_LERP: f32 = 9.6;
-const MAIN_PAGE_ITEM_COUNT: usize = if cfg!(feature = "mobile-controls") {
-    7
-} else {
-    6
-};
+const MAIN_PAGE_ITEM_SPACING: f32 = 88.0;
+const MAIN_PAGE_TOP_PADDING: f32 = 20.0;
+const MAIN_PAGE_ITEM_HEIGHT: f32 = 50.0;
+const MAIN_PAGE_BOTTOM_PADDING: f32 = 20.0;
+const MAIN_PAGE_CONTENT_HEIGHT: f32 = 470.0;
+const MAIN_PAGE_CAMERA_LERP: f32 = 7.5;
+#[cfg(feature = "mobile-controls")]
+const MAIN_PAGE_LABELS: &[&str] = &[
+    "NOTE COLORS",
+    "ADJUST DELAY AND COMBO",
+    "GRAPHICS",
+    "OPTIMIZATION",
+    "VISUALS",
+    "GAMEPLAY",
+    "CONTROLS",
+    "MOBILE CONTROLS",
+];
+#[cfg(not(feature = "mobile-controls"))]
+const MAIN_PAGE_LABELS: &[&str] = &[
+    "NOTE COLORS",
+    "ADJUST DELAY AND COMBO",
+    "GRAPHICS",
+    "OPTIMIZATION",
+    "VISUALS",
+    "GAMEPLAY",
+    "CONTROLS",
+];
+const MAIN_PAGE_ITEM_COUNT: usize = MAIN_PAGE_LABELS.len();
 const CHECKBOX_FPS: f32 = 24.0;
 const CHECKBOX_SCALE: f32 = 0.9;
+
+/// Mirrors JS Engine's OptionsState camera: keep the selected category inside
+/// the visible content area instead of letting the list overflow the screen.
+fn main_menu_scroll_target(selected: usize) -> f32 {
+    let selected_y = MAIN_PAGE_TOP_PADDING
+        + selected.min(MAIN_PAGE_ITEM_COUNT.saturating_sub(1)) as f32 * MAIN_PAGE_ITEM_SPACING;
+    let centered = selected_y + MAIN_PAGE_ITEM_HEIGHT * 0.5 - MAIN_PAGE_CONTENT_HEIGHT * 0.5;
+    let content_height = MAIN_PAGE_TOP_PADDING
+        + MAIN_PAGE_ITEM_COUNT.saturating_sub(1) as f32 * MAIN_PAGE_ITEM_SPACING
+        + MAIN_PAGE_ITEM_HEIGHT
+        + MAIN_PAGE_BOTTOM_PADDING;
+    centered.clamp(0.0, (content_height - MAIN_PAGE_CONTENT_HEIGHT).max(0.0))
+}
 
 #[derive(Clone, Copy, Debug)]
 struct ControlEntry {
@@ -241,6 +277,7 @@ pub enum OptionsEntry {
 enum MenuPage {
     Main,
     Graphics,
+    Optimization,
     Visuals,
     Gameplay,
     Delay,
@@ -267,6 +304,14 @@ enum BoolKey {
     ShowRatings,
     ShowNotes,
     ShowRenderedNotes,
+    CharsAndBg,
+    OpponentLightStrum,
+    BotLightStrum,
+    PlayerLightStrum,
+    ShowMs,
+    NoSpawnFunc,
+    NoHitFuncs,
+    LessBotLag,
     BotplayWatermark,
     BotplayTextFade,
     MissRating,
@@ -326,6 +371,7 @@ enum FloatKey {
 enum IntKey {
     Framerate,
     FpsRate,
+    MaxNotes,
     #[cfg(feature = "mobile-controls")]
     MobileControlsMode,
     RatingOffset,
@@ -612,6 +658,8 @@ pub struct OptionsMenu {
     cancel_sound: Option<Sound>,
     rows: Vec<SettingRow>,
     row_positions: Vec<Vec2>,
+    /// Vertical camera offset used by the main category list, in canvas pixels.
+    main_scroll: f32,
     checkboxes: Vec<Option<CheckboxVisual>>,
     visible: bool,
     hold_time: f32,
@@ -714,6 +762,7 @@ impl OptionsMenu {
             cancel_sound,
             rows: Vec::new(),
             row_positions: Vec::new(),
+            main_scroll: 0.0,
             checkboxes: Vec::new(),
             visible: true,
             hold_time: 0.0,
@@ -842,6 +891,67 @@ impl OptionsMenu {
                     " FPS",
                 ),
             ],
+            MenuPage::Optimization => vec![
+                SettingRow::toggle(
+                    "Chars & BG",
+                    "If unchecked, gameplay will only show the HUD.",
+                    BoolKey::CharsAndBg,
+                ),
+                SettingRow::toggle(
+                    "Light Opponent Strums",
+                    "If this is unchecked, the Opponent strums won't light up when the Opponent hits a note.",
+                    BoolKey::OpponentLightStrum,
+                ),
+                SettingRow::toggle(
+                    "Light Botplay Strums",
+                    "If this is unchecked, the Player strums won't light when Botplay is active.",
+                    BoolKey::BotLightStrum,
+                ),
+                SettingRow::toggle(
+                    "Light Player Strums",
+                    "If this is unchecked, the player strums won't light up when you hit notes.",
+                    BoolKey::PlayerLightStrum,
+                ),
+                SettingRow::toggle(
+                    "Show Ratings",
+                    "If unchecked, the game will not show a rating sprite when hitting a note.",
+                    BoolKey::ShowRatings,
+                ),
+                SettingRow::toggle(
+                    "Show Combo Numbers",
+                    "If unchecked, the game will not show combo numbers when hitting a note.",
+                    BoolKey::ShowComboNumbers,
+                ),
+                SettingRow::toggle(
+                    "Show MS Popup",
+                    "If checked, hitting a note will also show how late/early you hit it.",
+                    BoolKey::ShowMs,
+                ),
+                SettingRow::toggle(
+                    "Disable onSpawnNote Lua Calls",
+                    "If checked, the game will not call onSpawnNote when a note is spawned.\nIf you have a script that uses that, maybe leave it on.",
+                    BoolKey::NoSpawnFunc,
+                ),
+                SettingRow::toggle(
+                    "Disable Hit Lua Calls",
+                    "If checked, the game will not call note hit functions when a note is hit.",
+                    BoolKey::NoHitFuncs,
+                ),
+                SettingRow::toggle(
+                    "Even LESS Botplay Lag",
+                    "Reduce Botplay lag even further by skipping its popups and hold splashes.",
+                    BoolKey::LessBotLag,
+                ),
+                SettingRow::int(
+                    "Max Rendered Notes",
+                    "The max amount of notes that the game can render onscreen.\nTo remove this limit, set it to 0.",
+                    IntKey::MaxNotes,
+                    0,
+                    99999,
+                    1,
+                    " Notes",
+                ),
+            ],
             MenuPage::Visuals => {
                 let mut rows = Vec::new();
                 let mut rating_quotes = discover_rating_quotes();
@@ -921,16 +1031,6 @@ impl OptionsMenu {
                     "Show Combo",
                     "If checked, the game will show the combo word when you hit notes.",
                     BoolKey::ShowCombo,
-                ));
-                rows.push(SettingRow::toggle(
-                    "Show Combo Numbers",
-                    "If unchecked, combo numbers won't pop up when hitting notes.",
-                    BoolKey::ShowComboNumbers,
-                ));
-                rows.push(SettingRow::toggle(
-                    "Show Ratings",
-                    "If unchecked, judgement sprites won't pop up when hitting notes.",
-                    BoolKey::ShowRatings,
                 ));
                 rows.push(SettingRow::toggle(
                     "Show Notes",
@@ -1462,6 +1562,15 @@ impl OptionsMenu {
         }
     }
 
+    fn update_main_scroll(&mut self, elapsed: f32) {
+        if self.page != MenuPage::Main {
+            return;
+        }
+        let target = main_menu_scroll_target(self.selected);
+        let lerp = (elapsed.max(0.0) * MAIN_PAGE_CAMERA_LERP).clamp(0.0, 1.0);
+        self.main_scroll += (target - self.main_scroll) * lerp;
+    }
+
     fn update_row_positions(&mut self, elapsed: f32) {
         if self.page == MenuPage::Main {
             return;
@@ -1522,6 +1631,14 @@ impl OptionsMenu {
             BoolKey::ShowRatings => self.data.showRating,
             BoolKey::ShowNotes => self.data.showNotes,
             BoolKey::ShowRenderedNotes => self.data.showRenderedNotes,
+            BoolKey::CharsAndBg => self.data.charsAndBG,
+            BoolKey::OpponentLightStrum => self.data.opponentLightStrum,
+            BoolKey::BotLightStrum => self.data.botLightStrum,
+            BoolKey::PlayerLightStrum => self.data.playerLightStrum,
+            BoolKey::ShowMs => self.data.showMS,
+            BoolKey::NoSpawnFunc => self.data.noSpawnFunc,
+            BoolKey::NoHitFuncs => self.data.noHitFuncs,
+            BoolKey::LessBotLag => self.data.lessBotLag,
             BoolKey::BotplayWatermark => self.data.botplayWatermark,
             BoolKey::BotplayTextFade => self.data.botTxtFade,
             BoolKey::MissRating => self.data.missRating,
@@ -1573,6 +1690,14 @@ impl OptionsMenu {
             BoolKey::ShowRatings => self.data.showRating = value,
             BoolKey::ShowNotes => self.data.showNotes = value,
             BoolKey::ShowRenderedNotes => self.data.showRenderedNotes = value,
+            BoolKey::CharsAndBg => self.data.charsAndBG = value,
+            BoolKey::OpponentLightStrum => self.data.opponentLightStrum = value,
+            BoolKey::BotLightStrum => self.data.botLightStrum = value,
+            BoolKey::PlayerLightStrum => self.data.playerLightStrum = value,
+            BoolKey::ShowMs => self.data.showMS = value,
+            BoolKey::NoSpawnFunc => self.data.noSpawnFunc = value,
+            BoolKey::NoHitFuncs => self.data.noHitFuncs = value,
+            BoolKey::LessBotLag => self.data.lessBotLag = value,
             BoolKey::BotplayWatermark => self.data.botplayWatermark = value,
             BoolKey::BotplayTextFade => self.data.botTxtFade = value,
             BoolKey::MissRating => self.data.missRating = value,
@@ -1669,6 +1794,7 @@ impl OptionsMenu {
         match key {
             IntKey::Framerate => self.data.framerate,
             IntKey::FpsRate => self.data.fpsRate,
+            IntKey::MaxNotes => self.data.maxNotes,
             #[cfg(feature = "mobile-controls")]
             IntKey::MobileControlsMode => self.data.mobileControlsMode as i32,
             IntKey::RatingOffset => self.data.ratingOffset.round() as i32,
@@ -1683,6 +1809,7 @@ impl OptionsMenu {
         match key {
             IntKey::Framerate => self.data.framerate = value,
             IntKey::FpsRate => self.data.fpsRate = value.clamp(1, 1000),
+            IntKey::MaxNotes => self.data.maxNotes = value.clamp(0, 99999),
             #[cfg(feature = "mobile-controls")]
             IntKey::MobileControlsMode => self.data.mobileControlsMode = value.clamp(0, 5) as u8,
             IntKey::RatingOffset => self.data.ratingOffset = value as f32,
@@ -2008,6 +2135,14 @@ impl OptionsMenu {
             BoolKey::ShowRatings => data.showRating,
             BoolKey::ShowNotes => data.showNotes,
             BoolKey::ShowRenderedNotes => data.showRenderedNotes,
+            BoolKey::CharsAndBg => data.charsAndBG,
+            BoolKey::OpponentLightStrum => data.opponentLightStrum,
+            BoolKey::BotLightStrum => data.botLightStrum,
+            BoolKey::PlayerLightStrum => data.playerLightStrum,
+            BoolKey::ShowMs => data.showMS,
+            BoolKey::NoSpawnFunc => data.noSpawnFunc,
+            BoolKey::NoHitFuncs => data.noHitFuncs,
+            BoolKey::LessBotLag => data.lessBotLag,
             BoolKey::BotplayWatermark => data.botplayWatermark,
             BoolKey::BotplayTextFade => data.botTxtFade,
             BoolKey::MissRating => data.missRating,
@@ -2069,6 +2204,7 @@ impl OptionsMenu {
         match key {
             IntKey::Framerate => data.framerate,
             IntKey::FpsRate => data.fpsRate,
+            IntKey::MaxNotes => data.maxNotes,
             #[cfg(feature = "mobile-controls")]
             IntKey::MobileControlsMode => data.mobileControlsMode as i32,
             IntKey::RatingOffset => data.ratingOffset.round() as i32,
@@ -2108,6 +2244,9 @@ impl OptionsMenu {
         self.page = page;
         self.selected = 0;
         self.hold_time = 0.0;
+        if page == MenuPage::Main {
+            self.main_scroll = 0.0;
+        }
         if page == MenuPage::Controls {
             self.controls_selected = 0;
             self.controls_alt = 0;
@@ -2136,11 +2275,12 @@ impl OptionsMenu {
             0 => MenuPage::NoteColors,
             1 => MenuPage::Delay,
             2 => MenuPage::Graphics,
-            3 => MenuPage::Visuals,
-            4 => MenuPage::Gameplay,
-            5 => MenuPage::Controls,
+            3 => MenuPage::Optimization,
+            4 => MenuPage::Visuals,
+            5 => MenuPage::Gameplay,
+            6 => MenuPage::Controls,
             #[cfg(feature = "mobile-controls")]
-            6 => MenuPage::MobileControls,
+            7 => MenuPage::MobileControls,
             _ => MenuPage::Main,
         };
         self.open_page(page);
@@ -2664,6 +2804,7 @@ impl OptionsMenu {
         }
 
         self.update_row_positions(elapsed);
+        self.update_main_scroll(elapsed);
 
         if self.page == MenuPage::Controls {
             self.update_controls_menu(elapsed, mobile, gamepad);
@@ -2893,31 +3034,22 @@ impl OptionsMenu {
                 1.0,
                 0.9 * title_scale,
             );
-            #[cfg(feature = "mobile-controls")]
-            let labels = [
-                "NOTE COLORS",
-                "ADJUST DELAY AND COMBO",
-                "GRAPHICS",
-                "VISUALS",
-                "GAMEPLAY",
-                "CONTROLS",
-                "MOBILE CONTROLS",
-            ];
-            #[cfg(not(feature = "mobile-controls"))]
-            let labels = [
-                "NOTE COLORS",
-                "ADJUST DELAY AND COMBO",
-                "GRAPHICS",
-                "VISUALS",
-                "GAMEPLAY",
-                "CONTROLS",
-            ];
-            let content = editor.rect("options.content", Rect::new(100.0, 130.0, 1100.0, 470.0));
+            let labels = MAIN_PAGE_LABELS;
+            let content = editor.rect(
+                "options.content",
+                Rect::new(100.0, 130.0, 1100.0, MAIN_PAGE_CONTENT_HEIGHT),
+            );
             let content_scale = editor.scale("options.content");
-            let item_spacing = if labels.len() > 6 { 78.0 } else { 88.0 };
-            let base_y = if labels.len() > 6 { 120.0 } else { 150.0 };
             for (index, label) in labels.iter().enumerate() {
-                let y = content.y + (base_y - 130.0 + index as f32 * item_spacing) * content_scale;
+                let y = content.y
+                    + (MAIN_PAGE_TOP_PADDING + index as f32 * MAIN_PAGE_ITEM_SPACING
+                        - self.main_scroll)
+                        * content_scale;
+                // The main list now behaves like JS Engine's scrolling options
+                // camera: categories outside the content rect are not drawn.
+                if y < content.y - 8.0 * content_scale || y > content.y + content.h {
+                    continue;
+                }
                 let x = content.x + (210.0 - 100.0) * content_scale;
                 let alpha = if index == self.selected { 1.0 } else { 0.58 };
                 let width = draw_bold_text(texture, atlas, label, x, y, alpha, 0.9 * content_scale);
@@ -2959,6 +3091,7 @@ impl OptionsMenu {
         }
         let title = match self.page {
             MenuPage::Graphics => "GRAPHICS SETTINGS",
+            MenuPage::Optimization => "OPTIMIZATION SETTINGS",
             MenuPage::Visuals => "VISUALS SETTINGS",
             MenuPage::Gameplay => "GAMEPLAY SETTINGS",
             MenuPage::Controls => "CONTROLS",
@@ -4165,9 +4298,11 @@ fn discover_menu_songs() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckboxVisual, crop_note_preview_frames, discover_menu_songs, discover_note_skins,
-        discover_rating_quotes, discover_rating_styles, discover_splash_skins, hsv_to_rgb,
-        note_skin_display_name, rating_style_key, rgb_hex, rgb_to_hsv, stepped_float_value,
+        CheckboxVisual, MAIN_PAGE_CONTENT_HEIGHT, MAIN_PAGE_ITEM_COUNT, MAIN_PAGE_ITEM_HEIGHT,
+        MAIN_PAGE_ITEM_SPACING, MAIN_PAGE_LABELS, MAIN_PAGE_TOP_PADDING, crop_note_preview_frames,
+        discover_menu_songs, discover_note_skins, discover_rating_quotes, discover_rating_styles,
+        discover_splash_skins, hsv_to_rgb, main_menu_scroll_target, note_skin_display_name,
+        rating_style_key, rgb_hex, rgb_to_hsv, stepped_float_value,
     };
     use crate::objects::note_atlas::NoteAtlas;
 
@@ -4275,6 +4410,73 @@ mod tests {
     }
 
     #[test]
+    fn optimization_page_exposes_the_js_engine_performance_toggles() {
+        let source = include_str!("options.rs");
+        let page = source
+            .split("MenuPage::Optimization =>")
+            .nth(1)
+            .expect("Optimization page exists")
+            .split("MenuPage::Visuals =>")
+            .next()
+            .expect("Optimization page is bounded");
+        assert_eq!(page.matches("SettingRow::").count(), 11);
+        for exact in [
+            "\"Chars & BG\"",
+            "\"Light Opponent Strums\"",
+            "\"Light Botplay Strums\"",
+            "\"Light Player Strums\"",
+            "\"Show Ratings\"",
+            "\"Show Combo Numbers\"",
+            "\"Show MS Popup\"",
+            "\"Disable onSpawnNote Lua Calls\"",
+            "\"Disable Hit Lua Calls\"",
+            "\"Even LESS Botplay Lag\"",
+            "\"Max Rendered Notes\"",
+        ] {
+            assert!(page.contains(exact), "missing {exact}");
+        }
+        for key in [
+            "BoolKey::CharsAndBg",
+            "BoolKey::OpponentLightStrum",
+            "BoolKey::BotLightStrum",
+            "BoolKey::PlayerLightStrum",
+            "BoolKey::ShowRatings",
+            "BoolKey::ShowComboNumbers",
+            "BoolKey::ShowMs",
+            "BoolKey::NoSpawnFunc",
+            "BoolKey::NoHitFuncs",
+            "BoolKey::LessBotLag",
+            "IntKey::MaxNotes",
+        ] {
+            assert!(page.contains(key), "missing {key}");
+        }
+        assert!(MAIN_PAGE_LABELS.contains(&"OPTIMIZATION"));
+        assert!(source.contains("MenuPage::Optimization => \"OPTIMIZATION SETTINGS\""));
+    }
+
+    #[test]
+    fn main_menu_camera_keeps_every_category_inside_the_content_area() {
+        assert_eq!(main_menu_scroll_target(0), 0.0);
+        let last = MAIN_PAGE_ITEM_COUNT - 1;
+        assert!(
+            main_menu_scroll_target(last) > 0.0,
+            "the last category must scroll into view"
+        );
+        for selected in 0..MAIN_PAGE_ITEM_COUNT {
+            let y = MAIN_PAGE_TOP_PADDING + selected as f32 * MAIN_PAGE_ITEM_SPACING
+                - main_menu_scroll_target(selected);
+            assert!(y >= 0.0, "category {selected} is above the content area");
+            assert!(
+                y + MAIN_PAGE_ITEM_HEIGHT <= MAIN_PAGE_CONTENT_HEIGHT,
+                "category {selected} overflows the content area"
+            );
+        }
+        let source = include_str!("options.rs");
+        assert!(source.contains("self.main_scroll"));
+        assert!(source.contains("MAIN_PAGE_CAMERA_LERP"));
+    }
+
+    #[test]
     fn asset_dependent_choices_keep_safe_defaults() {
         let styles = discover_rating_styles();
         assert!(styles.iter().any(|style| style == "Default"));
@@ -4344,19 +4546,17 @@ mod tests {
 
     #[test]
     fn note_color_editor_is_a_main_option_and_not_a_visuals_row() {
-        let source = include_str!("options.rs");
-        let main = source
-            .split("fn draw_main")
-            .nth(1)
-            .expect("main options menu exists")
-            .split("fn draw_submenu")
-            .next()
-            .expect("main options menu is bounded");
-        let note_colors = main.find("\"NOTE COLORS\"").expect("Note Colors entry");
-        let delay = main
-            .find("\"ADJUST DELAY AND COMBO\"")
+        let note_colors = MAIN_PAGE_LABELS
+            .iter()
+            .position(|label| *label == "NOTE COLORS")
+            .expect("Note Colors entry");
+        let delay = MAIN_PAGE_LABELS
+            .iter()
+            .position(|label| *label == "ADJUST DELAY AND COMBO")
             .expect("Delay entry");
-        assert!(note_colors < delay, "Note Colors must be the first entry");
+        assert_eq!(note_colors, 0, "Note Colors must be the first entry");
+        assert!(note_colors < delay, "Note Colors must come before Delay");
+        let source = include_str!("options.rs");
 
         let visuals = source
             .split("MenuPage::Visuals =>")

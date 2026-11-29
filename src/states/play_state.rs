@@ -4663,16 +4663,18 @@ impl PlayState {
                 )
             })
             .collect::<Vec<_>>();
-        for (index, lane, note_type, sustain) in spawn_callbacks {
-            self.dispatch_script_callback(
-                "onSpawnNote",
-                &[
-                    ScriptValue::Integer(index as i64),
-                    ScriptValue::Integer(lane as i64),
-                    ScriptValue::String(note_type),
-                    ScriptValue::Boolean(sustain),
-                ],
-            );
+        if !self.ClientPrefs.data.noSpawnFunc {
+            for (index, lane, note_type, sustain) in spawn_callbacks {
+                self.dispatch_script_callback(
+                    "onSpawnNote",
+                    &[
+                        ScriptValue::Integer(index as i64),
+                        ScriptValue::Integer(lane as i64),
+                        ScriptValue::String(note_type),
+                        ScriptValue::Boolean(sustain),
+                    ],
+                );
+            }
         }
         loaded_scripts
     }
@@ -5861,6 +5863,8 @@ impl PlayState {
         {
             // Key-down uses the normal press animation. A successful hit
             // switches it to confirm below, matching Psych's input flow.
+            // Psych does not gate this animation behind Light Player Strums;
+            // that option only hides the confirm animation on hits.
             strum.press(false, self.isPixelStage);
         }
 
@@ -5913,10 +5917,16 @@ impl PlayState {
         let opponent_play = self.ClientPrefs.data.opponentplay;
         let controlled_side = if opponent_play { 0 } else { 1 };
 
-        if let Some(strum) = self
-            .strumLineNotes
-            .iter_mut()
-            .find(|strum| strum.player == controlled_side && strum.noteData == lane)
+        let light_strum = if self.cpuControlled {
+            self.ClientPrefs.data.botLightStrum
+        } else {
+            self.ClientPrefs.data.playerLightStrum
+        };
+        if light_strum
+            && let Some(strum) = self
+                .strumLineNotes
+                .iter_mut()
+                .find(|strum| strum.player == controlled_side && strum.noteData == lane)
         {
             strum.press(true, self.isPixelStage);
         }
@@ -6032,7 +6042,7 @@ impl PlayState {
             self.play_hitsound();
         }
 
-        if sustainLength > 0.0 {
+        if sustainLength > 0.0 && !(self.cpuControlled && self.ClientPrefs.data.lessBotLag) {
             self.spawn_note_hold_cover(lane, controlled_side, strumTime);
         }
 
@@ -6075,16 +6085,24 @@ impl PlayState {
             self.iconP1.bump(1.15);
             self.iconP3.bump(1.15);
         }
-        self.dispatch_script_callback(
-            "goodNoteHit",
-            &[
-                ScriptValue::Integer(index as i64),
-                ScriptValue::Integer(lane as i64),
-                ScriptValue::String(noteType.clone()),
-                ScriptValue::Boolean(isSustainNote),
-            ],
-        );
-        self.pop_up_score(strumTime, false, defer_rating).await;
+        if !self.ClientPrefs.data.noHitFuncs {
+            self.dispatch_script_callback(
+                "goodNoteHit",
+                &[
+                    ScriptValue::Integer(index as i64),
+                    ScriptValue::Integer(lane as i64),
+                    ScriptValue::String(noteType.clone()),
+                    ScriptValue::Boolean(isSustainNote),
+                ],
+            );
+        }
+        self.pop_up_score(
+            strumTime,
+            false,
+            defer_rating,
+            self.cpuControlled && self.ClientPrefs.data.lessBotLag,
+        )
+        .await;
         if self.lastJudgementNoteSplash && !noteSplashDisabled {
             self.spawn_note_splash(lane, controlled_side);
         }
@@ -6257,10 +6275,11 @@ impl PlayState {
                 }
             }
         }
-        if let Some(strum) = self
-            .strumLineNotes
-            .iter_mut()
-            .find(|strum| strum.player == remote_side && strum.noteData == lane)
+        if self.ClientPrefs.data.opponentLightStrum
+            && let Some(strum) = self
+                .strumLineNotes
+                .iter_mut()
+                .find(|strum| strum.player == remote_side && strum.noteData == lane)
         {
             strum.press(true, self.isPixelStage);
         }
@@ -7181,17 +7200,22 @@ impl PlayState {
                 abot_audio.as_ref().map(|(_, position)| *position),
             );
         }
-        if let Some(character) = self.boyfriendCharacter.as_mut() {
-            character.beat_hit(current_beat);
-            character.update(elapsed, self.stepCrochet, self.playbackRate);
-        }
-        if let Some(character) = self.opponentCharacter.as_mut() {
-            character.beat_hit(current_beat);
-            character.update(elapsed, self.stepCrochet, self.playbackRate);
-        }
-        if let Some(character) = self.girlfriendCharacter.as_mut() {
-            character.beat_hit(current_beat);
-            character.update(elapsed, self.stepCrochet, self.playbackRate);
+        // Chars & BG off keeps the stage and characters out of the draw pass,
+        // so skip their beat/dance updates as well instead of paying for
+        // invisible animation work every frame.
+        if self.ClientPrefs.data.charsAndBG {
+            if let Some(character) = self.boyfriendCharacter.as_mut() {
+                character.beat_hit(current_beat);
+                character.update(elapsed, self.stepCrochet, self.playbackRate);
+            }
+            if let Some(character) = self.opponentCharacter.as_mut() {
+                character.beat_hit(current_beat);
+                character.update(elapsed, self.stepCrochet, self.playbackRate);
+            }
+            if let Some(character) = self.girlfriendCharacter.as_mut() {
+                character.beat_hit(current_beat);
+                character.update(elapsed, self.stepCrochet, self.playbackRate);
+            }
         }
 
         // Psych Botplay automatically presses every player note at its
@@ -7450,21 +7474,23 @@ impl PlayState {
             self.RecalculateRating(false);
         }
 
-        for index in sustainHits {
-            if let Some((direction, note_type)) = self
-                .notes
-                .get(index)
-                .map(|note| (note.noteData.min(3), note.noteType.clone()))
-            {
-                self.dispatch_script_callback(
-                    "goodNoteHit",
-                    &[
-                        ScriptValue::Integer(index as i64),
-                        ScriptValue::Integer(direction as i64),
-                        ScriptValue::String(note_type),
-                        ScriptValue::Boolean(true),
-                    ],
-                );
+        if !self.ClientPrefs.data.noHitFuncs {
+            for index in sustainHits {
+                if let Some((direction, note_type)) = self
+                    .notes
+                    .get(index)
+                    .map(|note| (note.noteData.min(3), note.noteType.clone()))
+                {
+                    self.dispatch_script_callback(
+                        "goodNoteHit",
+                        &[
+                            ScriptValue::Integer(index as i64),
+                            ScriptValue::Integer(direction as i64),
+                            ScriptValue::String(note_type),
+                            ScriptValue::Boolean(true),
+                        ],
+                    );
+                }
             }
         }
 
@@ -7542,10 +7568,14 @@ impl PlayState {
                     }
                 }
             }
-            if let Some(strum) = self
-                .strumLineNotes
-                .iter_mut()
-                .find(|strum| strum.player == autoplay_side && strum.noteData == lane)
+            // Normal autoplay is the opponent side; Play as Opponent turns the
+            // autoplay side into Boyfriend, but Psych still routes both through
+            // opponentNoteHit, so Light Opponent Strums controls the animation.
+            if self.ClientPrefs.data.opponentLightStrum
+                && let Some(strum) = self
+                    .strumLineNotes
+                    .iter_mut()
+                    .find(|strum| strum.player == autoplay_side && strum.noteData == lane)
             {
                 strum.press(true, self.isPixelStage);
             }
@@ -8138,6 +8168,11 @@ impl PlayState {
         if !self.songLoaded || self.camera.gameAlpha <= 0.0 {
             return;
         }
+        // JS Engine "Chars & BG": the gameplay camera keeps a black backdrop
+        // and only camHUD (receptors, notes, health bar, text) is drawn.
+        if !self.ClientPrefs.data.charsAndBG {
+            return;
+        }
 
         self.begin_game_camera();
         if self.videoCamera == "game" && self.videoOrder == 0 {
@@ -8223,6 +8258,9 @@ impl PlayState {
     /// player sprite with Psych's dedicated bf-dead character.
     pub fn draw_game_over_world(&self, dead_boyfriend: &CharacterSprite) {
         if !self.songLoaded || self.camera.gameAlpha <= 0.0 {
+            return;
+        }
+        if !self.ClientPrefs.data.charsAndBG {
             return;
         }
 
@@ -8341,6 +8379,7 @@ impl PlayState {
         } else {
             0..0
         };
+        let max_notes = self.ClientPrefs.data.maxNotes.max(0) as usize;
         let mut rendered_notes = 0usize;
         for note in &self.notes[visible_notes] {
             if note.missed {
@@ -8364,6 +8403,12 @@ impl PlayState {
                 160.0
             };
             if note.visible_on_screen(CANVAS_HEIGHT, margin) {
+                // JS Engine's "Max Rendered Notes" defers notes once the
+                // onscreen limit is reached; Rust keeps the chart loaded but
+                // stops drawing the surplus notes.
+                if max_notes > 0 && rendered_notes >= max_notes {
+                    break;
+                }
                 let lane = note.noteData.min(3);
                 let isHurt = note.noteType == "Hurt Note";
                 let usePalette = usePreprocessedRgb;
@@ -8781,6 +8826,33 @@ impl PlayState {
         texture
     }
 
+    /// JS Engine's "Show MS Popup": a short-lived text next to the judgement
+    /// that reports how early or late the note was hit.
+    fn spawn_ms_popup(&mut self, note_diff: f32, rating: &str, playback_rate: f32) {
+        let playback_rate = playback_rate.max(0.001);
+        let text = if self.cpuControlled {
+            "0 MS (Bot)".to_string()
+        } else {
+            // Psych displays the early/late offset after dividing by the
+            // playback rate, with late hits as positive milliseconds.
+            format!("{:.3} MS", -note_diff / playback_rate)
+        };
+        let combo_shift = if self.combo >= 10_000 {
+            30.0 * self.combo.to_string().len().saturating_sub(4) as f32
+        } else {
+            0.0
+        };
+        let x =
+            CANVAS_WIDTH * 0.35 + 80.0 + self.ClientPrefs.data.comboOffset[0] as f32 + combo_shift;
+        // MSText centers itself on camHUD and then tweens 8 pixels down.
+        let y = CANVAS_HEIGHT * 0.5 + 8.0 - self.ClientPrefs.data.comboOffset[1] as f32;
+        let mut popup = HudTextPopup::new(&text, x, y, 20);
+        popup.color = ms_popup_color(rating);
+        popup.startDelay = 1.4 / playback_rate;
+        popup.fadeDuration = 0.2 / playback_rate;
+        self.textPopups.push(popup);
+    }
+
     fn spawn_simple_popup(
         &mut self,
         rating: &str,
@@ -8871,16 +8943,24 @@ impl PlayState {
     }
 
     pub async fn popUpScore(&mut self, strumTime: f32, ratingDisabled: bool) {
-        self.pop_up_score(strumTime, ratingDisabled, false).await;
+        self.pop_up_score(strumTime, ratingDisabled, false, false)
+            .await;
     }
 
     /// `defer_rating` lets Botplay judge a whole frame's notes before doing
-    /// one rating recalculation instead of one per note.
-    async fn pop_up_score(&mut self, strumTime: f32, ratingDisabled: bool, defer_rating: bool) {
+    /// one rating recalculation instead of one per note. `skip_popup` keeps
+    /// the judgement and score but skips the visual popups (LESS Botplay Lag).
+    async fn pop_up_score(
+        &mut self,
+        strumTime: f32,
+        ratingDisabled: bool,
+        defer_rating: bool,
+        skip_popup: bool,
+    ) {
         let playbackRate = self.playbackRate.max(0.001);
-        let noteDiff = (strumTime - self.songPosition - self.ClientPrefs.data.noteOffset
-            + self.ClientPrefs.data.ratingOffset)
-            .abs();
+        let signed_note_diff = strumTime - self.songPosition - self.ClientPrefs.data.noteOffset
+            + self.ClientPrefs.data.ratingOffset;
+        let noteDiff = signed_note_diff.abs();
 
         // Conductor.judgeNote keeps the same ordered windows as Psych Engine:
         // sick -> good -> bad -> shit (the last rating is the fallback).
@@ -8908,6 +8988,13 @@ impl PlayState {
             }
         }
 
+        if skip_popup {
+            if !defer_rating {
+                self.updateScoreText();
+            }
+            return;
+        }
+
         let uiFolder = if self.stageUI != "normal" {
             format!("{}UI/", self.uiPrefix)
         } else {
@@ -8923,6 +9010,10 @@ impl PlayState {
         if !self.ClientPrefs.data.comboStacking {
             self.comboGroup.clear();
             self.textPopups.clear();
+        }
+
+        if self.ClientPrefs.data.showMS && !self.ClientPrefs.data.hideHud {
+            self.spawn_ms_popup(signed_note_diff, &daRating.name, playbackRate);
         }
 
         let placement = CANVAS_WIDTH * 0.35;
@@ -9788,6 +9879,27 @@ fn simple_rating_color(rating: &str) -> Color {
     }
 }
 
+/// Rating names can come from custom quote lists, so match the known prefixes
+/// instead of requiring the exact lowercase keys used by the default set.
+fn ms_popup_color(rating: &str) -> Color {
+    let rating = rating.to_ascii_lowercase();
+    if rating.contains("perfect") {
+        YELLOW
+    } else if rating.contains("sick") {
+        Color::new(0.0, 1.0, 1.0, 1.0)
+    } else if rating.contains("good") {
+        LIME
+    } else if rating.contains("bad") {
+        ORANGE
+    } else if rating.contains("shit") || rating.contains("crap") {
+        RED
+    } else if rating.contains("miss") {
+        Color::new(204.0 / 255.0, 66.0 / 255.0, 66.0 / 255.0, 1.0)
+    } else {
+        WHITE
+    }
+}
+
 fn ratingNameForPercent(ratingPercent: f32) -> &'static str {
     // Compatibility helper for the old hardcoded Psych thresholds. The live
     // rating name comes from the selected Rating Quotes list.
@@ -9893,12 +10005,12 @@ mod tests {
     use super::{
         active_note_start, automatic_strum_side, bf_icon_style_name, equipped_skin_character_name,
         health_bar_texture_for_style, is_hidden_opponent_effect, lua_font_asset_path,
-        note_time_prefix_len, online_is_local_note, online_note_strum_side, opponent_side_alpha,
-        parse_event_bool, parse_event_number, parse_screen_shake_pair, parse_strum_tween_target,
-        psych_botplay_note_ready, psych_health_after_hit, psych_health_after_miss,
-        psych_health_after_opponent_drain, psych_health_icon_beat_rotation,
-        psych_health_icon_frames, psych_note_strum_side, psych_scroll_speed,
-        psych_step_at_position, ratingNameForPercent, resolve_lua_tween_target,
+        ms_popup_color, note_time_prefix_len, online_is_local_note, online_note_strum_side,
+        opponent_side_alpha, parse_event_bool, parse_event_number, parse_screen_shake_pair,
+        parse_strum_tween_target, psych_botplay_note_ready, psych_health_after_hit,
+        psych_health_after_miss, psych_health_after_opponent_drain,
+        psych_health_icon_beat_rotation, psych_health_icon_frames, psych_note_strum_side,
+        psych_scroll_speed, psych_step_at_position, ratingNameForPercent, resolve_lua_tween_target,
         set_bar_background_script_property, set_bar_script_property, smooth_health_step,
         time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text, time_bar_text,
         translate_psych_shader_source, trim_receptor_effects, visible_note_range,
@@ -9906,6 +10018,7 @@ mod tests {
     use crate::backend::BpmChange;
     use crate::backend::song::ChartNote;
     use crate::objects::note::Note;
+    use macroquad::prelude::{Color, LIME, ORANGE, RED, WHITE, YELLOW};
 
     #[test]
     fn psych_vcr_shader_varyings_are_initialized_inside_main() {
@@ -10514,6 +10627,20 @@ mod tests {
         assert_eq!(ratingNameForPercent(0.8), "Great");
         assert_eq!(ratingNameForPercent(0.9), "Sick!");
         assert_eq!(ratingNameForPercent(1.0), "Perfect!!");
+    }
+
+    #[test]
+    fn ms_popup_colors_follow_psych_and_custom_quote_names() {
+        assert_eq!(ms_popup_color("perfect"), YELLOW);
+        assert_eq!(ms_popup_color("Sick!!"), Color::new(0.0, 1.0, 1.0, 1.0));
+        assert_eq!(ms_popup_color("Good!"), LIME);
+        assert_eq!(ms_popup_color("Bad."), ORANGE);
+        assert_eq!(ms_popup_color("Shit."), RED);
+        assert_eq!(
+            ms_popup_color("Miss.."),
+            Color::new(204.0 / 255.0, 66.0 / 255.0, 66.0 / 255.0, 1.0)
+        );
+        assert_eq!(ms_popup_color("You Suck!"), WHITE);
     }
 
     #[test]

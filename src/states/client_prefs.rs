@@ -80,6 +80,24 @@ pub struct ClientPrefsData {
     pub oppNoteAlpha: f32,
     /// Draws how many notes are currently rendered on screen.
     pub showRenderedNotes: bool,
+    /// JS Engine "Chars & BG": draws the stage and characters during gameplay.
+    pub charsAndBG: bool,
+    /// JS Engine "Light Opponent Strums": lights the opponent receptors.
+    pub opponentLightStrum: bool,
+    /// JS Engine "Light Botplay Strums": lights the player receptors during Botplay.
+    pub botLightStrum: bool,
+    /// JS Engine "Light Player Strums": lights the player receptors on manual hits.
+    pub playerLightStrum: bool,
+    /// JS Engine "Show MS Popup": shows the signed hit offset after a judgement.
+    pub showMS: bool,
+    /// JS Engine "Disable onSpawnNote Lua Calls".
+    pub noSpawnFunc: bool,
+    /// JS Engine "Disable Hit Lua Calls".
+    pub noHitFuncs: bool,
+    /// JS Engine "Even LESS Botplay Lag": skips Botplay popups and hold splashes.
+    pub lessBotLag: bool,
+    /// JS Engine "Max Rendered Notes": 0 means unlimited.
+    pub maxNotes: i32,
     /// Hides the BOTPLAY watermark when Botplay is active.
     pub botplayWatermark: bool,
     /// Fades the BOTPLAY watermark in and out instead of leaving it static.
@@ -217,6 +235,15 @@ impl Default for ClientPrefsData {
             showNotes: true,
             oppNoteAlpha: 0.35,
             showRenderedNotes: false,
+            charsAndBG: true,
+            opponentLightStrum: true,
+            botLightStrum: true,
+            playerLightStrum: true,
+            showMS: false,
+            noSpawnFunc: false,
+            noHitFuncs: false,
+            lessBotLag: false,
+            maxNotes: 0,
             botplayWatermark: true,
             botTxtFade: true,
             missRating: false,
@@ -392,6 +419,15 @@ mod tests {
         assert!(prefs.showNotes);
         assert_eq!(prefs.oppNoteAlpha, 0.35);
         assert!(!prefs.showRenderedNotes);
+        assert!(prefs.charsAndBG);
+        assert!(prefs.opponentLightStrum);
+        assert!(prefs.botLightStrum);
+        assert!(prefs.playerLightStrum);
+        assert!(!prefs.showMS);
+        assert!(!prefs.noSpawnFunc);
+        assert!(!prefs.noHitFuncs);
+        assert!(!prefs.lessBotLag);
+        assert_eq!(prefs.maxNotes, 0);
         assert!(prefs.botplayWatermark);
         assert!(prefs.botTxtFade);
         assert_eq!(prefs.fpsRate, 1);
@@ -422,6 +458,15 @@ mod tests {
         prefs.showNotes = false;
         prefs.oppNoteAlpha = 0.65;
         prefs.showRenderedNotes = true;
+        prefs.charsAndBG = false;
+        prefs.opponentLightStrum = false;
+        prefs.botLightStrum = false;
+        prefs.playerLightStrum = false;
+        prefs.showMS = true;
+        prefs.noSpawnFunc = true;
+        prefs.noHitFuncs = true;
+        prefs.lessBotLag = true;
+        prefs.maxNotes = 500;
         prefs.botplayWatermark = false;
         prefs.botTxtFade = false;
         prefs.fpsRate = 30;
@@ -457,6 +502,15 @@ mod tests {
         assert!(!restored.showNotes);
         assert_eq!(restored.oppNoteAlpha, 0.65);
         assert!(restored.showRenderedNotes);
+        assert!(!restored.charsAndBG);
+        assert!(!restored.opponentLightStrum);
+        assert!(!restored.botLightStrum);
+        assert!(!restored.playerLightStrum);
+        assert!(restored.showMS);
+        assert!(restored.noSpawnFunc);
+        assert!(restored.noHitFuncs);
+        assert!(restored.lessBotLag);
+        assert_eq!(restored.maxNotes, 500);
         assert!(!restored.botplayWatermark);
         assert!(!restored.botTxtFade);
         assert_eq!(restored.fpsRate, 30);
