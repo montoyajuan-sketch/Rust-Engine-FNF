@@ -16,9 +16,9 @@ const PSYCH_MENU_SPACING_X: f32 = 20.0;
 const PSYCH_MENU_SPACING_Y: f32 = 120.0 * 1.3;
 const PSYCH_MENU_LERP: f32 = 9.6;
 const MAIN_PAGE_ITEM_COUNT: usize = if cfg!(feature = "mobile-controls") {
-    6
+    7
 } else {
-    5
+    6
 };
 const CHECKBOX_FPS: f32 = 24.0;
 const CHECKBOX_SCALE: f32 = 0.9;
@@ -329,7 +329,6 @@ enum StringKey {
 
 #[derive(Clone, Copy, Debug)]
 enum ActionKey {
-    EditNoteColors,
     #[cfg(feature = "mobile-controls")]
     EditMobileLayout,
 }
@@ -857,11 +856,6 @@ impl OptionsMenu {
                     0.1,
                     1,
                     "%",
-                ));
-                rows.push(SettingRow::action(
-                    "Note Colors",
-                    "Customize RGB palettes used by all selected note and splash skins (normal and pixel).",
-                    ActionKey::EditNoteColors,
                 ));
                 rows.push(SettingRow::toggle(
                     "Disable Note RGB",
@@ -1862,13 +1856,14 @@ impl OptionsMenu {
 
     fn select_main(&mut self, action: usize) {
         let page = match action {
-            0 => MenuPage::Delay,
-            1 => MenuPage::Graphics,
-            2 => MenuPage::Visuals,
-            3 => MenuPage::Gameplay,
-            4 => MenuPage::Controls,
+            0 => MenuPage::NoteColors,
+            1 => MenuPage::Delay,
+            2 => MenuPage::Graphics,
+            3 => MenuPage::Visuals,
+            4 => MenuPage::Gameplay,
+            5 => MenuPage::Controls,
             #[cfg(feature = "mobile-controls")]
-            5 => MenuPage::MobileControls,
+            6 => MenuPage::MobileControls,
             _ => MenuPage::Main,
         };
         self.open_page(page);
@@ -2465,16 +2460,6 @@ impl OptionsMenu {
         }
 
         if (mobile.accept_pressed || mobile.space_pressed)
-            && matches!(
-                self.rows.get(self.selected).map(|row| &row.value),
-                Some(SettingValue::Action(ActionKey::EditNoteColors))
-            )
-        {
-            self.open_page(MenuPage::NoteColors);
-            return;
-        }
-
-        if (mobile.accept_pressed || mobile.space_pressed)
             && let Some(SettingRow {
                 value: SettingValue::Bool(key),
                 ..
@@ -2633,6 +2618,7 @@ impl OptionsMenu {
             );
             #[cfg(feature = "mobile-controls")]
             let labels = [
+                "NOTE COLORS",
                 "ADJUST DELAY AND COMBO",
                 "GRAPHICS",
                 "VISUALS",
@@ -2642,6 +2628,7 @@ impl OptionsMenu {
             ];
             #[cfg(not(feature = "mobile-controls"))]
             let labels = [
+                "NOTE COLORS",
                 "ADJUST DELAY AND COMBO",
                 "GRAPHICS",
                 "VISUALS",
@@ -2650,9 +2637,10 @@ impl OptionsMenu {
             ];
             let content = editor.rect("options.content", Rect::new(100.0, 130.0, 1100.0, 470.0));
             let content_scale = editor.scale("options.content");
-            let base_y = 150.0;
+            let item_spacing = if labels.len() > 6 { 78.0 } else { 88.0 };
+            let base_y = if labels.len() > 6 { 120.0 } else { 150.0 };
             for (index, label) in labels.iter().enumerate() {
-                let y = content.y + (base_y - 130.0 + index as f32 * 88.0) * content_scale;
+                let y = content.y + (base_y - 130.0 + index as f32 * item_spacing) * content_scale;
                 let x = content.x + (210.0 - 100.0) * content_scale;
                 let alpha = if index == self.selected { 1.0 } else { 0.58 };
                 let width = draw_bold_text(texture, atlas, label, x, y, alpha, 0.9 * content_scale);
@@ -2959,7 +2947,7 @@ impl OptionsMenu {
 
         if mobile.back_pressed || mobile.shift_pressed {
             self.note_color_drag = 0;
-            self.open_page(MenuPage::Visuals);
+            self.open_page(MenuPage::Main);
             self.play_cancel();
             return;
         }
@@ -3799,20 +3787,6 @@ mod tests {
     use crate::objects::note_atlas::NoteAtlas;
 
     #[test]
-    fn options_main_categories_include_controls_but_keep_note_colors_separate() {
-        let categories = [
-            "ADJUST DELAY AND COMBO",
-            "GRAPHICS",
-            "VISUALS",
-            "GAMEPLAY",
-            "CONTROLS",
-        ];
-        assert_eq!(categories.len(), 5);
-        assert!(categories.contains(&"CONTROLS"));
-        assert!(!categories.contains(&"NOTE COLORS"));
-    }
-
-    #[test]
     fn gameplay_changers_match_the_enabled_psych_build_and_ranges() {
         let source = include_str!("options.rs");
         for exact in [
@@ -3881,8 +3855,21 @@ mod tests {
     }
 
     #[test]
-    fn note_color_editor_action_is_available_in_visuals() {
+    fn note_color_editor_is_a_main_option_and_not_a_visuals_row() {
         let source = include_str!("options.rs");
+        let main = source
+            .split("fn draw_main")
+            .nth(1)
+            .expect("main options menu exists")
+            .split("fn draw_submenu")
+            .next()
+            .expect("main options menu is bounded");
+        let note_colors = main.find("\"NOTE COLORS\"").expect("Note Colors entry");
+        let delay = main
+            .find("\"ADJUST DELAY AND COMBO\"")
+            .expect("Delay entry");
+        assert!(note_colors < delay, "Note Colors must be the first entry");
+
         let visuals = source
             .split("MenuPage::Visuals =>")
             .nth(1)
@@ -3890,8 +3877,7 @@ mod tests {
             .split("MenuPage::Gameplay =>")
             .next()
             .expect("Visuals page is bounded");
-        assert!(visuals.contains("\"Note Colors\""));
-        assert!(visuals.contains("ActionKey::EditNoteColors"));
+        assert!(!visuals.contains("\"Note Colors\""));
         assert!(visuals.contains("\"Disable Note RGB\""));
         assert!(source.contains("arrowRGBPixel"));
     }
