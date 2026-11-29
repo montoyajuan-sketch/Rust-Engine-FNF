@@ -467,7 +467,7 @@ async fn main() {
     // Load title textures/audio in a coroutine too. Draw a simple first-frame
     // loading prompt while Macroquad prepares the title atlas resources.
     let title_coroutine = macroquad::experimental::coroutines::start_coroutine(async move {
-        let title = TitleScreen::load(antialiasing).await;
+        let title = TitleScreen::load(antialiasing, &startup_menu_song).await;
         let music = MenuMusic::load(&startup_menu_song).await;
         (title, music)
     });
@@ -491,7 +491,6 @@ async fn main() {
         .retrieve()
         .expect("title coroutine must finish with loaded title assets");
     let mut title_screen = Some(title);
-    menu_music.start();
 
     // Heavy gameplay initialization runs as a Macroquad coroutine. The title
     // keeps animating and responding while PlayState loads its textures/audio.
@@ -535,6 +534,12 @@ async fn main() {
             {
                 title_confirmed_during_loading = true;
             }
+        }
+        if title_screen
+            .as_ref()
+            .is_some_and(TitleScreen::intro_has_started)
+        {
+            menu_music.start();
         }
 
         set_canvas_camera();
@@ -816,6 +821,12 @@ async fn main() {
                 && title_screen
                     .as_mut()
                     .is_some_and(|title| title.update(elapsed, mobile_input));
+            if title_screen
+                .as_ref()
+                .is_some_and(TitleScreen::intro_has_started)
+            {
+                menu_music.start();
+            }
             if title_finished {
                 if let Some(title) = title_screen.as_ref() {
                     transition_title_screen(
@@ -1087,8 +1098,11 @@ async fn main() {
             match action {
                 MainMenuAction::BackToTitle => {
                     main_menu = None;
-                    title_screen =
-                        Some(TitleScreen::load(play_state.ClientPrefs.data.antialiasing).await);
+                    let menu_song = play_state.ClientPrefs.data.daMenuMusic.clone();
+                    title_screen = Some(
+                        TitleScreen::load(play_state.ClientPrefs.data.antialiasing, &menu_song)
+                            .await,
+                    );
                     continue;
                 }
                 MainMenuAction::OpenFreeplay => {

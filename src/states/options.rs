@@ -292,6 +292,7 @@ enum BoolKey {
     Practice,
     Botplay,
     OpponentPlay,
+    OpponentDrain,
     #[cfg(feature = "mobile-controls")]
     MobileSpaceExtend,
     #[cfg(feature = "mobile-controls")]
@@ -318,6 +319,7 @@ enum FloatKey {
     SongSpeed,
     HealthGain,
     HealthLoss,
+    DrainLevel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,6 +344,7 @@ enum StringKey {
     RatingType,
     RatingQuotes,
     MenuSong,
+    BfIconStyle,
     HealthBarStyle,
     ScrollType,
     #[cfg(feature = "mobile-controls")]
@@ -1041,6 +1044,20 @@ impl OptionsMenu {
                     BoolKey::ScoreZoom,
                 ));
                 rows.push(SettingRow::choice(
+                    "BF Icon Style:",
+                    "How would you like your BF Icon to look like?",
+                    StringKey::BfIconStyle,
+                    &[
+                        "Default",
+                        "VS Nonsense V2",
+                        "Leather Engine",
+                        "Doki Doki+",
+                        "Mic'd Up",
+                        "FPS Plus",
+                        "OS 'Engine'",
+                    ],
+                ));
+                rows.push(SettingRow::choice(
                     "Health Bar Style:",
                     "How would you like your health bar to look?",
                     StringKey::HealthBarStyle,
@@ -1344,6 +1361,22 @@ impl OptionsMenu {
                         "If checked, you play the opponent side while your side is autoplayed.",
                         BoolKey::OpponentPlay,
                     ),
+                    SettingRow::toggle(
+                        "Opponent Health Drain",
+                        "If checked, opponent notes drain your health.",
+                        BoolKey::OpponentDrain,
+                    ),
+                    SettingRow::float_with_hold(
+                        "Health Drain Level",
+                        "Multiplies how much health opponent notes drain.",
+                        FloatKey::DrainLevel,
+                        0.0,
+                        10.0,
+                        0.1,
+                        1,
+                        "X",
+                        2.0,
+                    ),
                 ]
             }
             MenuPage::Delay => {
@@ -1514,6 +1547,7 @@ impl OptionsMenu {
             BoolKey::Practice => self.data.practice,
             BoolKey::Botplay => self.data.botplay,
             BoolKey::OpponentPlay => self.data.opponentplay,
+            BoolKey::OpponentDrain => self.data.opponentDrain,
             #[cfg(feature = "mobile-controls")]
             BoolKey::MobileSpaceExtend => self.data.spaceExtend,
             #[cfg(feature = "mobile-controls")]
@@ -1564,6 +1598,7 @@ impl OptionsMenu {
             BoolKey::Practice => self.data.practice = value,
             BoolKey::Botplay => self.data.botplay = value,
             BoolKey::OpponentPlay => self.data.opponentplay = value,
+            BoolKey::OpponentDrain => self.data.opponentDrain = value,
             #[cfg(feature = "mobile-controls")]
             BoolKey::MobileSpaceExtend => self.data.spaceExtend = value,
             #[cfg(feature = "mobile-controls")]
@@ -1604,6 +1639,7 @@ impl OptionsMenu {
             FloatKey::SongSpeed => self.data.songspeed,
             FloatKey::HealthGain => self.data.healthgain,
             FloatKey::HealthLoss => self.data.healthloss,
+            FloatKey::DrainLevel => self.data.drainLevel,
         }
     }
 
@@ -1625,6 +1661,7 @@ impl OptionsMenu {
             FloatKey::SongSpeed => self.data.songspeed = value,
             FloatKey::HealthGain => self.data.healthgain = value,
             FloatKey::HealthLoss => self.data.healthloss = value,
+            FloatKey::DrainLevel => self.data.drainLevel = value,
         }
     }
 
@@ -1669,6 +1706,7 @@ impl OptionsMenu {
             StringKey::RatingType => self.data.ratingType.clone(),
             StringKey::RatingQuotes => self.data.rateNameStuff.clone(),
             StringKey::MenuSong => self.data.daMenuMusic.clone(),
+            StringKey::BfIconStyle => self.data.bfIconStyle.clone(),
             StringKey::HealthBarStyle => self.data.healthBarStyle.clone(),
             StringKey::ScrollType => self.data.scrolltype.clone(),
             #[cfg(feature = "mobile-controls")]
@@ -1685,6 +1723,7 @@ impl OptionsMenu {
             StringKey::RatingType => self.data.ratingType = value,
             StringKey::RatingQuotes => self.data.rateNameStuff = value,
             StringKey::MenuSong => self.data.daMenuMusic = value,
+            StringKey::BfIconStyle => self.data.bfIconStyle = value,
             StringKey::HealthBarStyle => self.data.healthBarStyle = value,
             #[cfg(feature = "mobile-controls")]
             StringKey::HitboxLocation => self.data.hitboxLocation = value,
@@ -1935,6 +1974,7 @@ impl OptionsMenu {
                     StringKey::RatingType => defaults.ratingType,
                     StringKey::RatingQuotes => defaults.rateNameStuff,
                     StringKey::MenuSong => defaults.daMenuMusic,
+                    StringKey::BfIconStyle => defaults.bfIconStyle,
                     StringKey::HealthBarStyle => defaults.healthBarStyle,
                     StringKey::ScrollType => defaults.scrolltype,
                     #[cfg(feature = "mobile-controls")]
@@ -1993,6 +2033,7 @@ impl OptionsMenu {
             BoolKey::Practice => data.practice,
             BoolKey::Botplay => data.botplay,
             BoolKey::OpponentPlay => data.opponentplay,
+            BoolKey::OpponentDrain => data.opponentDrain,
             #[cfg(feature = "mobile-controls")]
             BoolKey::MobileSpaceExtend => data.spaceExtend,
             #[cfg(feature = "mobile-controls")]
@@ -2020,6 +2061,7 @@ impl OptionsMenu {
             FloatKey::SongSpeed => data.songspeed,
             FloatKey::HealthGain => data.healthgain,
             FloatKey::HealthLoss => data.healthloss,
+            FloatKey::DrainLevel => data.drainLevel,
         }
     }
 
@@ -2044,10 +2086,12 @@ impl OptionsMenu {
         self.data.songspeed = defaults.songspeed;
         self.data.healthgain = defaults.healthgain;
         self.data.healthloss = defaults.healthloss;
+        self.data.drainLevel = defaults.drainLevel;
         self.data.instakill = defaults.instakill;
         self.data.practice = defaults.practice;
         self.data.botplay = defaults.botplay;
         self.data.opponentplay = defaults.opponentplay;
+        self.data.opponentDrain = defaults.opponentDrain;
         self.refresh_scroll_speed_row();
         for (index, row) in self.rows.iter().enumerate() {
             if let SettingValue::Bool(key) = row.value {
@@ -4140,6 +4184,8 @@ mod tests {
             "Practice Mode",
             "Botplay",
             "Play as Opponent",
+            "Opponent Health Drain",
+            "Health Drain Level",
             "0.35",
             "0.05",
             "2.5",
@@ -4153,8 +4199,9 @@ mod tests {
             .split("MenuPage::Delay =>")
             .next()
             .expect("Gameplay Changers page is bounded");
-        assert_eq!(page.matches("SettingRow::").count(), 9);
+        assert_eq!(page.matches("SettingRow::").count(), 11);
         assert!(page.contains("FloatKey::SongSpeed"));
+        assert!(page.contains("FloatKey::DrainLevel"));
     }
 
     #[test]
@@ -4185,6 +4232,12 @@ mod tests {
             "\"Simple Rating Popups\"",
             "\"Rating Style:\"",
             "\"Menu Song:\"",
+            "\"BF Icon Style:\"",
+            "\"VS Nonsense V2\"",
+            "\"Leather Engine\"",
+            "\"Mic'd Up\"",
+            "\"FPS Plus\"",
+            "\"OS 'Engine'\"",
             "\"Health Bar Style:\"",
             "&[\"Vanilla\", \"Dave Engine\", \"Doki Doki+\"]",
             "\"Health Tweening\"",
@@ -4209,6 +4262,7 @@ mod tests {
             "StringKey::RatingType",
             "StringKey::RatingQuotes",
             "StringKey::MenuSong",
+            "StringKey::BfIconStyle",
             "StringKey::HealthBarStyle",
             "FloatKey::OppNoteAlpha",
             "IntKey::FpsRate",

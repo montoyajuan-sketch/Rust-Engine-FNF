@@ -49,6 +49,17 @@ impl HealthIcon {
         icon
     }
 
+    /// Checks both Psych icon names without loading the texture. Used by the
+    /// BF Icon Style option so a missing style asset keeps the character icon.
+    pub fn icon_asset_exists(character: &str) -> bool {
+        [
+            format!("assets/images/icons/{character}.png"),
+            format!("assets/images/icons/icon-{character}.png"),
+        ]
+        .iter()
+        .any(|path| mod_support::resolve_asset_path(path).exists())
+    }
+
     pub async fn changeIcon(&mut self, character: &str) {
         if self.char == character && self.texture.is_some() {
             return;

@@ -12,9 +12,10 @@ use macroquad::prelude::*;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const TITLE_BPM: f32 = 102.0;
+const TITLE_DEFAULT_BPM: f32 = 102.0;
 const TITLE_FPS: f32 = 24.0;
 const TITLE_CONFIRM_FADE_DURATION: f32 = 0.7;
+const TITLE_FLASH_DURATION: f32 = 0.45;
 const TITLE_INTRO_DELAY: f32 = 3.0;
 const TITLE_INTRO_BASE_Y: f32 = 200.0;
 const TITLE_INTRO_LINE_SPACING: f32 = 60.0;
@@ -199,6 +200,8 @@ pub struct TitleScreen {
     dance_right: Vec<usize>,
     dancing_right: bool,
     first_beat: bool,
+    /// Matches the selected menu song so the intro cues stay on its beats.
+    bpm: f32,
     beat_elapsed: f32,
     logo_elapsed: f32,
     gf_elapsed: f32,
@@ -210,13 +213,15 @@ pub struct TitleScreen {
     intro_delay_elapsed: f32,
     intro_started: bool,
     intro_skipped: bool,
+    /// Counts up after the intro ends so the title reveal flashes white.
+    flash_elapsed: Option<f32>,
     sick_beats: u32,
     intro_text: Vec<String>,
     intro_offset: f32,
 }
 
 impl TitleScreen {
-    pub async fn load(antialiasing: bool) -> Self {
+    pub async fn load(antialiasing: bool, menu_song: &str) -> Self {
         let config = mod_support::read_asset_text("assets/images/gfDanceTitle.json")
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -300,6 +305,7 @@ impl TitleScreen {
             dance_right,
             dancing_right: true,
             first_beat: true,
+            bpm: title_bpm_for_menu_song(menu_song),
             beat_elapsed: 0.0,
             logo_elapsed: 0.0,
             gf_elapsed: 0.0,
@@ -311,15 +317,28 @@ impl TitleScreen {
             intro_delay_elapsed: 0.0,
             intro_started: !play_intro,
             intro_skipped: !play_intro,
+            flash_elapsed: None,
             sick_beats: 0,
             intro_text: Vec::new(),
             intro_offset: 0.0,
         }
     }
 
+    /// True once the intro has begun or has been skipped. The main loop uses
+    /// this to start the menu music together with the intro instead of during
+    /// the initial black screen.
+    pub fn intro_has_started(&self) -> bool {
+        self.intro_started
+    }
+
     /// Returns true once the title screen has completed its confirm transition.
     pub fn update(&mut self, elapsed: f32, input: ControlInputFrame) -> bool {
         let dt = elapsed.clamp(0.0, 0.1);
+
+        if let Some(flash) = self.flash_elapsed {
+            let next = flash + dt;
+            self.flash_elapsed = (next < TITLE_FLASH_DURATION).then_some(next);
+        }
 
         if let Some(transition) = self.transition_elapsed.as_mut() {
             *transition = (*transition + dt).min(TITLE_CONFIRM_FADE_DURATION);
@@ -330,11 +349,14 @@ impl TitleScreen {
             self.intro_delay_elapsed = (self.intro_delay_elapsed + dt).min(TITLE_INTRO_DELAY);
             if self.intro_delay_elapsed >= TITLE_INTRO_DELAY {
                 self.intro_started = true;
+                // The main loop starts the menu music on this frame; reset the
+                // beat clock so the intro cues land on the song's beats.
+                self.beat_elapsed = 0.0;
             }
         }
 
         self.beat_elapsed += dt;
-        let beat_duration = 60.0 / TITLE_BPM;
+        let beat_duration = 60.0 / self.bpm.max(1.0);
         while self.beat_elapsed >= beat_duration {
             self.beat_elapsed -= beat_duration;
             self.logo_elapsed = 0.0;
@@ -398,10 +420,17 @@ impl TitleScreen {
         if self.intro_skipped {
             return;
         }
+        if !self.intro_started {
+            // Skipping before the intro starts also starts the music on this
+            // frame; align the title dance with its first beat.
+            self.beat_elapsed = 0.0;
+        }
         self.intro_started = true;
         self.intro_skipped = true;
         self.intro_text.clear();
         self.intro_offset = 0.0;
+        // Psych flashes the camera when the black intro screen is removed.
+        self.flash_elapsed = Some(0.0);
     }
 
     pub fn editor_items(&self) -> Vec<LayoutItem> {
@@ -439,6 +468,13 @@ impl TitleScreen {
 
     pub fn draw(&self, editor: &LayoutEditor) {
         clear_background(BLACK);
+
+        // Psych keeps the title hidden behind a black screen until the intro
+        // finishes. Only the intro text is visible during this phase.
+        if !self.intro_skipped {
+            self.draw_intro_text();
+            return;
+        }
 
         if let Some(texture) = self.gf_texture.as_ref() {
             let frames = if self.dancing_right {
@@ -503,23 +539,16 @@ impl TitleScreen {
             }
         }
 
-        if !self.intro_skipped {
-            if let Some(texture) = self.alphabet_texture.as_ref() {
-                for (index, line) in self.intro_text.iter().enumerate() {
-                    let y = TITLE_INTRO_BASE_Y
-                        + index as f32 * TITLE_INTRO_LINE_SPACING
-                        + self.intro_offset;
-                    let width = measure_bold_text(&self.alphabet_atlas, line, 1.0);
-                    draw_bold_text(
-                        texture,
-                        &self.alphabet_atlas,
-                        line,
-                        (CANVAS_WIDTH - width) * 0.5,
-                        y,
-                        1.0,
-                        1.0,
-                    );
-                }
+        if let Some(flash) = self.flash_elapsed {
+            let alpha = title_flash_alpha(flash);
+            if alpha > 0.0 {
+                draw_rectangle(
+                    0.0,
+                    0.0,
+                    CANVAS_WIDTH,
+                    CANVAS_HEIGHT,
+                    Color::new(1.0, 1.0, 1.0, alpha),
+                );
             }
         }
 
@@ -532,6 +561,26 @@ impl TitleScreen {
                     CANVAS_WIDTH,
                     CANVAS_HEIGHT,
                     Color::new(1.0, 1.0, 1.0, alpha),
+                );
+            }
+        }
+    }
+
+    fn draw_intro_text(&self) {
+        if let Some(texture) = self.alphabet_texture.as_ref() {
+            for (index, line) in self.intro_text.iter().enumerate() {
+                let y = TITLE_INTRO_BASE_Y
+                    + index as f32 * TITLE_INTRO_LINE_SPACING
+                    + self.intro_offset;
+                let width = measure_bold_text(&self.alphabet_atlas, line, 1.0);
+                draw_bold_text(
+                    texture,
+                    &self.alphabet_atlas,
+                    line,
+                    (CANVAS_WIDTH - width) * 0.5,
+                    y,
+                    1.0,
+                    1.0,
                 );
             }
         }
@@ -1035,6 +1084,24 @@ fn title_confirm_fade_alpha(elapsed: f32) -> f32 {
     }
 }
 
+/// White flashbang shown when the black intro screen is removed.
+fn title_flash_alpha(elapsed: f32) -> f32 {
+    let progress = (elapsed / TITLE_FLASH_DURATION).clamp(0.0, 1.0);
+    (1.0 - progress).powi(2)
+}
+
+/// Psych TitleState changes the Conductor BPM to match the selected menu song,
+/// keeping the title dances and intro cues synchronized with its music.
+fn title_bpm_for_menu_song(song: &str) -> f32 {
+    match song {
+        "Dave & Bambi" => 148.0,
+        "Dave & Bambi (Old)" => 150.0,
+        "DDTO+" => 120.0,
+        "Anniversary" => 115.0,
+        _ => TITLE_DEFAULT_BPM,
+    }
+}
+
 fn read_atlas(path: &str) -> NoteAtlas {
     mod_support::read_asset_text(path)
         .map(|xml| NoteAtlas::from_xml(&xml))
@@ -1231,8 +1298,9 @@ fn pointer_just_pressed() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        TITLE_CONFIRM_FADE_DURATION, TITLE_INTRO_DELAY, freeplay_button_rect, intro_cue,
-        options_button_rect, options_label_rect, parse_intro_line, title_confirm_fade_alpha,
+        TITLE_CONFIRM_FADE_DURATION, TITLE_DEFAULT_BPM, TITLE_FLASH_DURATION, TITLE_INTRO_DELAY,
+        freeplay_button_rect, intro_cue, options_button_rect, options_label_rect, parse_intro_line,
+        title_bpm_for_menu_song, title_confirm_fade_alpha, title_flash_alpha,
     };
     use crate::objects::note_atlas::NoteAtlas;
 
@@ -1272,6 +1340,24 @@ mod tests {
         assert!(title_confirm_fade_alpha(0.35) < 0.04);
         assert_eq!(title_confirm_fade_alpha(TITLE_CONFIRM_FADE_DURATION), 0.0);
         assert_eq!(title_confirm_fade_alpha(1.0), 0.0);
+    }
+
+    #[test]
+    fn title_intro_flashbang_fades_out_after_the_black_screen() {
+        assert!((title_flash_alpha(0.0) - 1.0).abs() < 0.0001);
+        assert!(title_flash_alpha(TITLE_FLASH_DURATION * 0.5) > 0.0);
+        assert_eq!(title_flash_alpha(TITLE_FLASH_DURATION), 0.0);
+        assert_eq!(title_flash_alpha(1.0), 0.0);
+    }
+
+    #[test]
+    fn title_bpm_follows_the_selected_menu_song() {
+        assert_eq!(title_bpm_for_menu_song("Default"), TITLE_DEFAULT_BPM);
+        assert_eq!(title_bpm_for_menu_song("Mashup"), TITLE_DEFAULT_BPM);
+        assert_eq!(title_bpm_for_menu_song("Dave & Bambi"), 148.0);
+        assert_eq!(title_bpm_for_menu_song("Dave & Bambi (Old)"), 150.0);
+        assert_eq!(title_bpm_for_menu_song("DDTO+"), 120.0);
+        assert_eq!(title_bpm_for_menu_song("Anniversary"), 115.0);
     }
 
     #[test]

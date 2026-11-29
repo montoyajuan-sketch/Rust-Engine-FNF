@@ -117,8 +117,14 @@ pub struct ClientPrefsData {
     pub practice: bool,
     pub botplay: bool,
     pub opponentplay: bool,
+    /// Psych's "Opponent Health Drain": opponent note hits damage the player.
+    pub opponentDrain: bool,
+    /// Psych's "Health Drain Level": multiplier for opponent note damage.
+    pub drainLevel: f32,
     pub downScroll: bool,
     pub hideHud: bool,
+    /// Psych's "BF Icon Style": swaps the Boyfriend health icon texture.
+    pub bfIconStyle: String,
     /// Psych's "Health Bar Style": Vanilla, Dave Engine, or Doki Doki+.
     pub healthBarStyle: String,
     pub healthBarAlpha: f32,
@@ -239,8 +245,11 @@ impl Default for ClientPrefsData {
             practice: false,
             botplay: false,
             opponentplay: false,
+            opponentDrain: false,
+            drainLevel: 1.0,
             downScroll: false,
             hideHud: false,
+            bfIconStyle: "Default".to_string(),
             healthBarStyle: "Vanilla".to_string(),
             healthBarAlpha: 1.0,
             smoothHealth: true,
@@ -389,7 +398,10 @@ mod tests {
         assert!(prefs.showMaxRam);
         assert!(!prefs.debugInfo);
         assert!(prefs.smoothHealth);
+        assert_eq!(prefs.bfIconStyle, "Default");
         assert_eq!(prefs.healthBarStyle, "Vanilla");
+        assert!(!prefs.opponentDrain);
+        assert_eq!(prefs.drainLevel, 1.0);
         assert_eq!(prefs.framerate, 60);
         assert_eq!(prefs.pauseMusic, "Tea Time");
     }
@@ -416,7 +428,10 @@ mod tests {
         prefs.showMaxRam = false;
         prefs.debugInfo = true;
         prefs.smoothHealth = false;
+        prefs.bfIconStyle = "Doki Doki+".to_string();
         prefs.healthBarStyle = "Doki Doki+".to_string();
+        prefs.opponentDrain = true;
+        prefs.drainLevel = 2.5;
         prefs.ratingOffset = -12.0;
         prefs.scrolltype = "constant".to_string();
         prefs.scrollspeed = 2.5;
@@ -448,7 +463,10 @@ mod tests {
         assert!(!restored.showMaxRam);
         assert!(restored.debugInfo);
         assert!(!restored.smoothHealth);
+        assert_eq!(restored.bfIconStyle, "Doki Doki+");
         assert_eq!(restored.healthBarStyle, "Doki Doki+");
+        assert!(restored.opponentDrain);
+        assert_eq!(restored.drainLevel, 2.5);
         assert_eq!(restored.ratingOffset, -12.0);
         assert_eq!(restored.scrolltype, "constant");
         assert_eq!(restored.scrollspeed, 2.5);

@@ -7463,30 +7463,41 @@ impl PlayState {
 
         let opponent_play = self.ClientPrefs.data.opponentplay;
         let autoplay_side = if opponent_play { 1 } else { 0 };
+        let mut opponent_drained = false;
         for index in opponentHits {
-            let (lane, strum_time, sustain_length, note_type, anim_suffix, gf_note, no_animation) =
-                self.notes.get(index).map_or(
+            let (
+                lane,
+                strum_time,
+                sustain_length,
+                note_type,
+                anim_suffix,
+                gf_note,
+                no_animation,
+                hit_health,
+            ) = self.notes.get(index).map_or(
+                (
+                    0,
+                    self.songPosition,
+                    0.0,
+                    String::new(),
+                    String::new(),
+                    false,
+                    false,
+                    0.0,
+                ),
+                |note| {
                     (
-                        0,
-                        self.songPosition,
-                        0.0,
-                        String::new(),
-                        String::new(),
-                        false,
-                        false,
-                    ),
-                    |note| {
-                        (
-                            note.noteData,
-                            note.strumTime,
-                            note.sustainLength,
-                            note.noteType.clone(),
-                            note.animSuffix.clone(),
-                            note.gfNote,
-                            note.noAnimation,
-                        )
-                    },
-                );
+                        note.noteData,
+                        note.strumTime,
+                        note.sustainLength,
+                        note.noteType.clone(),
+                        note.animSuffix.clone(),
+                        note.gfNote,
+                        note.noAnimation,
+                        note.hitHealth,
+                    )
+                },
+            );
             if sustain_length > 0.0 {
                 self.spawn_note_hold_cover(lane, autoplay_side, strum_time);
             }
@@ -7532,6 +7543,18 @@ impl PlayState {
                 strum.press(true, self.isPixelStage);
             }
             self.spawn_note_splash_with_style(lane, autoplay_side, note_type == "Hurt Note");
+            // Psych checks the 10% floor before every opponent note, so a
+            // burst stops draining once the bar reaches the floor.
+            if self.ClientPrefs.data.opponentDrain {
+                let before = self.health;
+                self.health = psych_health_after_opponent_drain(
+                    self.health,
+                    hit_health,
+                    self.ClientPrefs.data.drainLevel,
+                    self.practiceMode,
+                );
+                opponent_drained |= self.health < before;
+            }
             self.opponentHits += 1;
             self.opponentScore += 350;
             if opponent_play {
@@ -7541,6 +7564,14 @@ impl PlayState {
                 self.iconP2.bump(1.15);
                 self.iconP4.bump(1.15);
             }
+        }
+
+        if opponent_drained {
+            if !self.ClientPrefs.data.smoothHealth {
+                self.displayedHealth = self.health;
+            }
+            self.healthBar.updateValue(self.displayedHealth);
+            self.update_health_icon_frames();
         }
 
         let mut miss_damage = 0.0f32;
@@ -9482,8 +9513,13 @@ impl PlayState {
     }
 
     pub async fn changeBoyfriendIcon(&mut self, character: &str) {
-        self.iconP1.changeIcon(character).await;
-        self.iconP3.changeIcon(character).await;
+        // Psych only swaps icons for Boyfriend variants and keeps the
+        // character icon when the selected style asset is not installed.
+        let icon = bf_icon_style_name(character, &self.ClientPrefs.data.bfIconStyle)
+            .filter(|icon| HealthIcon::icon_asset_exists(icon))
+            .unwrap_or(character);
+        self.iconP1.changeIcon(icon).await;
+        self.iconP3.changeIcon(icon).await;
     }
 
     pub async fn changeOpponentIcon(&mut self, character: &str) {
@@ -9494,6 +9530,24 @@ impl PlayState {
 
 fn automatic_strum_side(opponent_play: bool) -> usize {
     if opponent_play { 1 } else { 0 }
+}
+
+/// Psych PlayState's BF Icon Style switch. Modded characters keep their own
+/// health icon; only Boyfriend variants use the selected style texture.
+fn bf_icon_style_name(character: &str, style: &str) -> Option<&'static str> {
+    let character = character.trim().to_ascii_lowercase();
+    if !character.starts_with("bf") && !character.starts_with("boyfriend") {
+        return None;
+    }
+    match style {
+        "VS Nonsense V2" => Some("bfnonsense"),
+        "Leather Engine" => Some("bfleather"),
+        "Doki Doki+" => Some("bfdoki"),
+        "Mic'd Up" => Some("bfmup"),
+        "FPS Plus" => Some("bffps"),
+        "OS 'Engine'" => Some("bfos"),
+        _ => None,
+    }
 }
 
 /// Psych keeps the automatic side at 0.35 alpha when middlescroll is active.
@@ -9606,6 +9660,27 @@ fn psych_health_after_miss(
         0.0
     } else {
         current - base_damage.max(0.0) * multiplier.max(0.0)
+    }
+}
+
+/// Psych's Opponent Health Drain stops subtracting once health reaches the
+/// 10% floor, unless Practice Mode is active. Each hit removes
+/// hitHealth * drainLevel.
+fn psych_health_after_opponent_drain(
+    current: f32,
+    base_damage: f32,
+    multiplier: f32,
+    practice_mode: bool,
+) -> f32 {
+    let damage = if base_damage.is_finite() && multiplier.is_finite() {
+        base_damage.max(0.0) * multiplier.max(0.0)
+    } else {
+        0.0
+    };
+    if !practice_mode && current <= 0.1 {
+        current
+    } else {
+        ((current - damage) * 100_000.0).round() / 100_000.0
     }
 }
 
@@ -9809,13 +9884,14 @@ fn formatTime(seconds: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        active_note_start, automatic_strum_side, equipped_skin_character_name,
+        active_note_start, automatic_strum_side, bf_icon_style_name, equipped_skin_character_name,
         health_bar_texture_for_style, is_hidden_opponent_effect, lua_font_asset_path,
         note_time_prefix_len, online_is_local_note, online_note_strum_side, opponent_side_alpha,
         parse_event_bool, parse_event_number, parse_screen_shake_pair, parse_strum_tween_target,
         psych_botplay_note_ready, psych_health_after_hit, psych_health_after_miss,
-        psych_health_icon_beat_rotation, psych_health_icon_frames, psych_note_strum_side,
-        psych_scroll_speed, psych_step_at_position, ratingNameForPercent, resolve_lua_tween_target,
+        psych_health_after_opponent_drain, psych_health_icon_beat_rotation,
+        psych_health_icon_frames, psych_note_strum_side, psych_scroll_speed,
+        psych_step_at_position, ratingNameForPercent, resolve_lua_tween_target,
         set_bar_background_script_property, set_bar_script_property, smooth_health_step,
         time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text, time_bar_text,
         translate_psych_shader_source, trim_receptor_effects, visible_note_range,
@@ -10238,6 +10314,36 @@ mod tests {
         assert_eq!(health_bar_texture_for_style("Doki Doki+"), "dokiHealthBar");
         assert_eq!(health_bar_texture_for_style("doki doki+"), "dokiHealthBar");
         assert_eq!(health_bar_texture_for_style("unknown"), "healthBar");
+    }
+
+    #[test]
+    fn bf_icon_styles_use_the_psych_icon_names() {
+        assert_eq!(
+            bf_icon_style_name("bf", "VS Nonsense V2"),
+            Some("bfnonsense")
+        );
+        assert_eq!(
+            bf_icon_style_name("boyfriend", "Leather Engine"),
+            Some("bfleather")
+        );
+        assert_eq!(bf_icon_style_name("bf-pixel", "Doki Doki+"), Some("bfdoki"));
+        assert_eq!(bf_icon_style_name("bf", "Mic'd Up"), Some("bfmup"));
+        assert_eq!(bf_icon_style_name("bf", "FPS Plus"), Some("bffps"));
+        assert_eq!(bf_icon_style_name("bf", "OS 'Engine'"), Some("bfos"));
+        assert_eq!(bf_icon_style_name("bf", "Default"), None);
+        assert_eq!(bf_icon_style_name("dad", "Doki Doki+"), None);
+    }
+
+    #[test]
+    fn opponent_health_drain_uses_the_drain_level_and_stops_at_the_psych_floor() {
+        assert!((psych_health_after_opponent_drain(1.0, 0.02, 1.0, false) - 0.98).abs() < 0.0001);
+        assert!((psych_health_after_opponent_drain(1.0, 0.02, 2.5, false) - 0.95).abs() < 0.0001);
+        assert_eq!(
+            psych_health_after_opponent_drain(0.1, 0.02, 1.0, false),
+            0.1
+        );
+        assert!((psych_health_after_opponent_drain(0.11, 0.02, 1.0, false) - 0.09).abs() < 0.0001);
+        assert!((psych_health_after_opponent_drain(0.1, 0.02, 1.0, true) - 0.08).abs() < 0.0001);
     }
 
     #[test]
