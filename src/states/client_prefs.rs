@@ -84,6 +84,16 @@ pub struct ClientPrefsData {
     pub botplayWatermark: bool,
     /// Fades the BOTPLAY watermark in and out instead of leaving it static.
     pub botTxtFade: bool,
+    /// Shows Psych's MISS rating popup when a note is missed.
+    pub missRating: bool,
+    /// Replaces rating/combo sprites with a compact text popup.
+    pub simplePopups: bool,
+    /// Rating sprite set under `images/ratings/`.
+    pub ratingType: String,
+    /// Rating quote list under `data/ratingQuotes/`.
+    pub rateNameStuff: String,
+    /// Menu music variation (`freakyMenu-<name>`), or `Default`/`None`.
+    pub daMenuMusic: String,
     /// How many frames the performance overlay waits before refreshing the FPS number.
     pub fpsRate: i32,
     /// Shows the peak RAM value next to the current memory usage.
@@ -201,6 +211,12 @@ impl Default for ClientPrefsData {
             showRenderedNotes: false,
             botplayWatermark: true,
             botTxtFade: true,
+            missRating: false,
+            simplePopups: false,
+            ratingType: "Default".to_string(),
+            // Preserve Rust Engine's previous Psych-style rating names.
+            rateNameStuff: "Psych Quotes".to_string(),
+            daMenuMusic: "Default".to_string(),
             fpsRate: 1,
             showMaxRam: true,
             debugInfo: false,

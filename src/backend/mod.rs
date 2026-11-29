@@ -12,6 +12,7 @@ pub mod lua_utilities;
 pub mod lua_video;
 pub mod mod_support;
 pub mod rating;
+pub mod rating_quotes;
 pub mod script_runtime;
 pub mod song;
 pub mod video_player;

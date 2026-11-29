@@ -269,6 +269,8 @@ enum BoolKey {
     ShowRenderedNotes,
     BotplayWatermark,
     BotplayTextFade,
+    MissRating,
+    SimplePopups,
     Flashing,
     CameraZooms,
     ScoreZoom,
@@ -337,6 +339,9 @@ enum StringKey {
     SplashSkin,
     TimeBarType,
     PauseMusic,
+    RatingType,
+    RatingQuotes,
+    MenuSong,
     ScrollType,
     #[cfg(feature = "mobile-controls")]
     HitboxLocation,
@@ -835,6 +840,27 @@ impl OptionsMenu {
             ],
             MenuPage::Visuals => {
                 let mut rows = Vec::new();
+                let mut rating_quotes = discover_rating_quotes();
+                if !rating_quotes
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&self.data.rateNameStuff))
+                {
+                    rating_quotes.push(self.data.rateNameStuff.clone());
+                }
+                let mut rating_styles = discover_rating_styles();
+                if !rating_styles
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&self.data.ratingType))
+                {
+                    rating_styles.push(self.data.ratingType.clone());
+                }
+                let mut menu_songs = discover_menu_songs();
+                if !menu_songs
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&self.data.daMenuMusic))
+                {
+                    menu_songs.push(self.data.daMenuMusic.clone());
+                }
                 let mut notes = discover_note_skins();
                 if !notes
                     .iter()
@@ -931,6 +957,28 @@ impl OptionsMenu {
                     "Botplay Text Fading",
                     "If checked, the BOTPLAY watermark fades in and out.",
                     BoolKey::BotplayTextFade,
+                ));
+                rows.push(SettingRow::toggle(
+                    "Miss Rating",
+                    "If checked, a MISS rating pops up when you miss a note.",
+                    BoolKey::MissRating,
+                ));
+                rows.push(SettingRow::choice(
+                    "Rating Quotes:",
+                    "Choose which text list is used for the rating name.",
+                    StringKey::RatingQuotes,
+                    &rating_quotes.iter().map(String::as_str).collect::<Vec<_>>(),
+                ));
+                rows.push(SettingRow::toggle(
+                    "Simple Rating Popups",
+                    "If checked, ratings and combo use compact text instead of sprites.",
+                    BoolKey::SimplePopups,
+                ));
+                rows.push(SettingRow::choice(
+                    "Rating Style:",
+                    "Choose the sprite style for rating and combo popups.",
+                    StringKey::RatingType,
+                    &rating_styles.iter().map(String::as_str).collect::<Vec<_>>(),
                 ));
                 rows.push(SettingRow::toggle(
                     "Disable Note RGB",
@@ -1040,6 +1088,12 @@ impl OptionsMenu {
                     "Choose the song for the Pause Screen.",
                     StringKey::PauseMusic,
                     &["None", "Tea Time"],
+                ));
+                rows.push(SettingRow::choice(
+                    "Menu Song:",
+                    "Choose the song that plays in the menus.",
+                    StringKey::MenuSong,
+                    &menu_songs.iter().map(String::as_str).collect::<Vec<_>>(),
                 ));
                 rows.push(SettingRow::toggle(
                     "Combo Stacking",
@@ -1430,6 +1484,8 @@ impl OptionsMenu {
             BoolKey::ShowRenderedNotes => self.data.showRenderedNotes,
             BoolKey::BotplayWatermark => self.data.botplayWatermark,
             BoolKey::BotplayTextFade => self.data.botTxtFade,
+            BoolKey::MissRating => self.data.missRating,
+            BoolKey::SimplePopups => self.data.simplePopups,
             BoolKey::Flashing => self.data.flashing,
             BoolKey::CameraZooms => self.data.camZooms,
             BoolKey::ScoreZoom => self.data.scoreZoom,
@@ -1478,6 +1534,8 @@ impl OptionsMenu {
             BoolKey::ShowRenderedNotes => self.data.showRenderedNotes = value,
             BoolKey::BotplayWatermark => self.data.botplayWatermark = value,
             BoolKey::BotplayTextFade => self.data.botTxtFade = value,
+            BoolKey::MissRating => self.data.missRating = value,
+            BoolKey::SimplePopups => self.data.simplePopups = value,
             BoolKey::Flashing => self.data.flashing = value,
             BoolKey::CameraZooms => self.data.camZooms = value,
             BoolKey::ScoreZoom => self.data.scoreZoom = value,
@@ -1601,6 +1659,9 @@ impl OptionsMenu {
             StringKey::SplashSkin => self.data.splashSkin.clone(),
             StringKey::TimeBarType => self.data.timeBarType.clone(),
             StringKey::PauseMusic => self.data.pauseMusic.clone(),
+            StringKey::RatingType => self.data.ratingType.clone(),
+            StringKey::RatingQuotes => self.data.rateNameStuff.clone(),
+            StringKey::MenuSong => self.data.daMenuMusic.clone(),
             StringKey::ScrollType => self.data.scrolltype.clone(),
             #[cfg(feature = "mobile-controls")]
             StringKey::HitboxLocation => self.data.hitboxLocation.clone(),
@@ -1613,6 +1674,9 @@ impl OptionsMenu {
             StringKey::SplashSkin => self.data.splashSkin = value,
             StringKey::TimeBarType => self.data.timeBarType = value,
             StringKey::PauseMusic => self.data.pauseMusic = value,
+            StringKey::RatingType => self.data.ratingType = value,
+            StringKey::RatingQuotes => self.data.rateNameStuff = value,
+            StringKey::MenuSong => self.data.daMenuMusic = value,
             #[cfg(feature = "mobile-controls")]
             StringKey::HitboxLocation => self.data.hitboxLocation = value,
             StringKey::ScrollType => {
@@ -1859,6 +1923,9 @@ impl OptionsMenu {
                     StringKey::SplashSkin => defaults.splashSkin,
                     StringKey::TimeBarType => defaults.timeBarType,
                     StringKey::PauseMusic => defaults.pauseMusic,
+                    StringKey::RatingType => defaults.ratingType,
+                    StringKey::RatingQuotes => defaults.rateNameStuff,
+                    StringKey::MenuSong => defaults.daMenuMusic,
                     StringKey::ScrollType => defaults.scrolltype,
                     #[cfg(feature = "mobile-controls")]
                     StringKey::HitboxLocation => defaults.hitboxLocation,
@@ -1893,6 +1960,8 @@ impl OptionsMenu {
             BoolKey::ShowRenderedNotes => data.showRenderedNotes,
             BoolKey::BotplayWatermark => data.botplayWatermark,
             BoolKey::BotplayTextFade => data.botTxtFade,
+            BoolKey::MissRating => data.missRating,
+            BoolKey::SimplePopups => data.simplePopups,
             BoolKey::Flashing => data.flashing,
             BoolKey::CameraZooms => data.camZooms,
             BoolKey::ScoreZoom => data.scoreZoom,
@@ -3947,11 +4016,104 @@ fn discover_splash_skins() -> Vec<String> {
     skins
 }
 
+/// Psych stores rating styles in lowercase folders with spaces replaced by
+/// dashes, so `VS Impostor` and `vs-impostor` must be treated as the same
+/// option.
+fn rating_style_key(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace(' ', "-")
+}
+
+fn contains_rating_style(styles: &[String], name: &str) -> bool {
+    let key = rating_style_key(name);
+    styles.iter().any(|style| rating_style_key(style) == key)
+}
+
+fn discover_rating_styles() -> Vec<String> {
+    let mut styles = vec!["Default".to_string()];
+    // Keep the JS Engine styles visible even before their assets are copied
+    // into `assets/images/ratings`; the loader falls back to Default when a
+    // style has no textures.
+    for style in [
+        "Doki Doki+",
+        "FIRE IN THE HOLE",
+        "Kade",
+        "NMCW",
+        "TGT V4",
+        "VS Impostor",
+        "Yeahs",
+    ] {
+        if !contains_rating_style(&styles, style) {
+            styles.push(style.to_string());
+        }
+    }
+    for line in mod_support::merged_text_lines("assets/images/ratings/list.txt") {
+        if !contains_rating_style(&styles, &line) {
+            styles.push(line);
+        }
+    }
+    for directory in mod_support::asset_search_directories("assets/images/ratings") {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case("default") && !contains_rating_style(&styles, name) {
+                styles.push(name.to_string());
+            }
+        }
+    }
+    styles
+}
+
+fn discover_rating_quotes() -> Vec<String> {
+    crate::backend::rating_quotes::available_quote_sets()
+}
+
+fn discover_menu_songs() -> Vec<String> {
+    let mut songs = vec!["Default".to_string(), "None".to_string()];
+    for directory in mod_support::asset_search_directories("assets/music") {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let extension = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default();
+            if !matches!(extension.to_ascii_lowercase().as_str(), "ogg" | "wav") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            let Some(name) = stem
+                .get(.."freakyMenu-".len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case("freakyMenu-"))
+                .map(|_| &stem["freakyMenu-".len()..])
+            else {
+                continue;
+            };
+            if !name.is_empty() && !songs.iter().any(|song| song.eq_ignore_ascii_case(name)) {
+                songs.push(name.to_string());
+            }
+        }
+    }
+    songs
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckboxVisual, crop_note_preview_frames, discover_note_skins, discover_splash_skins,
-        hsv_to_rgb, note_skin_display_name, rgb_hex, rgb_to_hsv, stepped_float_value,
+        CheckboxVisual, crop_note_preview_frames, discover_menu_songs, discover_note_skins,
+        discover_rating_quotes, discover_rating_styles, discover_splash_skins, hsv_to_rgb,
+        note_skin_display_name, rating_style_key, rgb_hex, rgb_to_hsv, stepped_float_value,
     };
     use crate::objects::note_atlas::NoteAtlas;
 
@@ -4008,6 +4170,11 @@ mod tests {
             "\"Show Rendered Notes\"",
             "\"Botplay Watermark\"",
             "\"Botplay Text Fading\"",
+            "\"Miss Rating\"",
+            "\"Rating Quotes:\"",
+            "\"Simple Rating Popups\"",
+            "\"Rating Style:\"",
+            "\"Menu Song:\"",
             "\"Health Tweening\"",
             "\"FPS Update Frequency\"",
             "\"Show Peak RAM\"",
@@ -4025,6 +4192,11 @@ mod tests {
             "BoolKey::ShowRenderedNotes",
             "BoolKey::BotplayWatermark",
             "BoolKey::BotplayTextFade",
+            "BoolKey::MissRating",
+            "BoolKey::SimplePopups",
+            "StringKey::RatingType",
+            "StringKey::RatingQuotes",
+            "StringKey::MenuSong",
             "FloatKey::OppNoteAlpha",
             "IntKey::FpsRate",
             "BoolKey::ShowMaxRam",
@@ -4033,6 +4205,30 @@ mod tests {
         ] {
             assert!(source.contains(key), "missing {key}");
         }
+    }
+
+    #[test]
+    fn asset_dependent_choices_keep_safe_defaults() {
+        let styles = discover_rating_styles();
+        assert!(styles.iter().any(|style| style == "Default"));
+        assert!(styles.iter().any(|style| style == "VS Impostor"));
+        for (index, style) in styles.iter().enumerate() {
+            let key = rating_style_key(style);
+            assert!(
+                !styles[..index]
+                    .iter()
+                    .any(|other| rating_style_key(other) == key),
+                "duplicate rating style option: {style}"
+            );
+        }
+
+        let quotes = discover_rating_quotes();
+        assert!(quotes.iter().any(|quote| quote == "Psych Quotes"));
+        assert!(quotes.iter().any(|quote| quote == "Quotes"));
+
+        let songs = discover_menu_songs();
+        assert!(songs.iter().any(|song| song == "Default"));
+        assert!(songs.iter().any(|song| song == "None"));
     }
 
     #[test]

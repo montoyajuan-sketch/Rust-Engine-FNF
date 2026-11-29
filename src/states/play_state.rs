@@ -28,6 +28,7 @@ use crate::backend::lua_substate::{LuaSubstateApi, LuaSubstateCommand};
 use crate::backend::lua_text::{LuaText, LuaTextApi, LuaTextCommand};
 use crate::backend::lua_utilities;
 use crate::backend::lua_video::{LuaVideoApi, LuaVideoCommand, detect_start_video};
+use crate::backend::rating_quotes::{self, RatingQuote};
 use crate::backend::script_runtime::{ScriptManager, ScriptValue};
 use crate::backend::video_player::VideoPlayer;
 use crate::backend::{
@@ -35,9 +36,9 @@ use crate::backend::{
 };
 use crate::canvas::{CANVAS_HEIGHT, CANVAS_WIDTH, set_canvas_camera};
 use crate::objects::{
-    ABotSpeaker, Bar, CharacterSprite, GameCamera, HealthIcon, HudPopup, Note, NoteAtlas,
-    NoteHoldCover, NoteHoldCoverAssets, NoteSplash, StageWorld, StrumAnimation, StrumNote,
-    default_note_atlas, default_note_splash_atlas, note_rgb, vanilla_song_stage,
+    ABotSpeaker, Bar, CharacterSprite, GameCamera, HealthIcon, HudPopup, HudTextPopup, Note,
+    NoteAtlas, NoteHoldCover, NoteHoldCoverAssets, NoteSplash, StageWorld, StrumAnimation,
+    StrumNote, default_note_atlas, default_note_splash_atlas, note_rgb, vanilla_song_stage,
 };
 use crate::states::client_prefs::ClientPrefs;
 use crate::states::controls::GamepadInput;
@@ -1258,6 +1259,8 @@ pub struct PlayState {
     pub totalPlayed: i32,
     pub totalNotesHit: f32,
     pub ratingsData: Vec<Rating>,
+    /// Active Psych rating quote list used by the score text.
+    pub ratingQuotes: Vec<RatingQuote>,
     pub instakillOnMiss: bool,
     pub practiceMode: bool,
     pub healthLoss: f32,
@@ -1293,6 +1296,8 @@ pub struct PlayState {
     npsValue: f32,
     renderedNotes: usize,
     pub comboGroup: Vec<HudPopup>,
+    /// Text fallbacks for Miss Rating and Simple Rating Popups.
+    pub textPopups: Vec<HudTextPopup>,
     /// Cached judgement HUD textures, keyed by asset name. Botplay can hit
     /// many notes per frame, so reloading these PNGs per note caused lag.
     popupTextures: HashMap<String, Option<Texture2D>>,
@@ -1581,6 +1586,7 @@ impl PlayState {
             totalPlayed: 0,
             totalNotesHit: 0.0,
             ratingsData,
+            ratingQuotes: rating_quotes::load_rating_quotes(&ClientPrefs.data.rateNameStuff),
             instakillOnMiss: false,
             practiceMode: false,
             healthLoss: 1.0,
@@ -1613,6 +1619,7 @@ impl PlayState {
             npsValue: 0.0,
             renderedNotes: 0,
             comboGroup: Vec::new(),
+            textPopups: Vec::new(),
             popupTextures: HashMap::new(),
             scoreTxtTween: 0.0,
             notes: Vec::new(),
@@ -5411,6 +5418,7 @@ impl PlayState {
         self.opponentScore = 0;
         self.opponentHits = 0;
         self.comboGroup.clear();
+        self.textPopups.clear();
         self.noteSplashes.clear();
         self.noteHoldCovers.clear();
         self.cameraSections = chart.sections.clone();
@@ -5665,8 +5673,15 @@ impl PlayState {
         for rating in &mut self.ratingsData {
             rating.hits = old_hits.get(&rating.name).copied().unwrap_or(0);
         }
-        // Rating images can change with preferences/mods; reload lazily.
+        // Rating images and quote lists can change with preferences/mods.
         self.popupTextures.clear();
+        self.textPopups.clear();
+        self.ratingQuotes = rating_quotes::load_rating_quotes(&self.ClientPrefs.data.rateNameStuff);
+        if self.totalPlayed != 0 {
+            self.ratingName =
+                rating_quotes::rating_name_for_quotes(&self.ratingQuotes, self.ratingPercent);
+            self.updateScoreText();
+        }
         let base_safe_zone = (166.0 * (self.ClientPrefs.data.safeFrames / 10.0)).clamp(20.0, 400.0);
         self.playbackRate = self.ClientPrefs.data.songspeed.clamp(0.5, 3.0);
         self.safeZoneOffset = base_safe_zone * self.playbackRate;
@@ -7635,6 +7650,13 @@ impl PlayState {
 
         if total_misses > 0 {
             self.register_misses_with_damage(total_misses, miss_damage);
+            if !self.cpuControlled
+                && self.ClientPrefs.data.missRating
+                && self.showRating
+                && !self.ClientPrefs.data.hideHud
+            {
+                self.pop_up_miss(total_misses).await;
+            }
         }
 
         // Each held sustain child restores its own configured Note.hitHealth.
@@ -8608,7 +8630,8 @@ impl PlayState {
         self.ratingName = "?".to_string();
         if self.totalPlayed != 0 {
             self.ratingPercent = (self.totalNotesHit / self.totalPlayed as f32).clamp(0.0, 1.0);
-            self.ratingName = ratingNameForPercent(self.ratingPercent).to_string();
+            self.ratingName =
+                rating_quotes::rating_name_for_quotes(&self.ratingQuotes, self.ratingPercent);
         } else {
             self.ratingPercent = 0.0;
         }
@@ -8657,6 +8680,7 @@ impl PlayState {
             .iter()
             .map(|rating| rating.image.clone())
             .collect::<Vec<_>>();
+        names.push("miss".to_string());
         names.push("combo".to_string());
         names.extend((0..=9).map(|digit| format!("num{digit}")));
         for name in names {
@@ -8673,14 +8697,114 @@ impl PlayState {
         is_pixel_stage: bool,
         antialias: bool,
     ) -> Option<Texture2D> {
-        if let Some(cached) = self.popupTextures.get(name) {
+        let style = self.ClientPrefs.data.ratingType.trim().to_ascii_lowercase();
+        let style = style.replace(' ', "-");
+        let prefix = format!("ratings/{style}/");
+        let cache_key = format!("{prefix}{name}");
+        if let Some(cached) = self.popupTextures.get(&cache_key) {
             return cached.clone();
         }
         let ui_postfix = self.uiPostfix.clone();
-        let texture =
-            HudPopup::load_texture(name, ui_folder, &ui_postfix, is_pixel_stage, antialias).await;
-        self.popupTextures.insert(name.to_string(), texture.clone());
+        let texture = HudPopup::load_texture_with_prefix(
+            name,
+            &prefix,
+            ui_folder,
+            &ui_postfix,
+            is_pixel_stage,
+            antialias,
+        )
+        .await;
+        self.popupTextures.insert(cache_key, texture.clone());
         texture
+    }
+
+    fn spawn_simple_popup(
+        &mut self,
+        rating: &str,
+        combo: i32,
+        playback_rate: f32,
+        is_pixel_stage: bool,
+    ) {
+        if self.ClientPrefs.data.hideHud || (!self.showRating && !self.showComboNum) {
+            return;
+        }
+        let mut lines: Vec<String> = Vec::new();
+        if self.showRating {
+            lines.push(simple_rating_text(rating).to_string());
+        }
+        if self.showComboNum {
+            lines.push(combo.to_string());
+        }
+        let text = lines.join("\n");
+        let size = if is_pixel_stage { 28 } else { 32 };
+        let mut popup = HudTextPopup::new(&text, CANVAS_WIDTH * 0.5, CANVAS_HEIGHT * 0.5, size);
+        popup.color = simple_rating_color(rating);
+        popup.velocity = vec2(0.0, -40.0 * playback_rate);
+        popup.acceleration = vec2(0.0, 100.0 * playback_rate * playback_rate);
+        popup.startDelay = self.crochet * 0.002 / playback_rate.max(0.001);
+        popup.fadeDuration = 0.35 / playback_rate.max(0.001);
+        self.textPopups.push(popup);
+    }
+
+    /// Psych's optional MISS judgement. Uses the `miss` sprite when the active
+    /// rating style provides one and falls back to a text popup otherwise.
+    async fn pop_up_miss(&mut self, count: usize) {
+        if count == 0 || self.ClientPrefs.data.hideHud || !self.showRating {
+            return;
+        }
+        let playbackRate = self.playbackRate.max(0.001);
+        let negative_combo = -(count.min(i32::MAX as usize) as i32);
+        if !self.ClientPrefs.data.comboStacking {
+            self.comboGroup.clear();
+            self.textPopups.clear();
+        }
+        if self.ClientPrefs.data.simplePopups {
+            self.spawn_simple_popup("miss", negative_combo, playbackRate, self.isPixelStage);
+            return;
+        }
+
+        let ui_folder = if self.stageUI != "normal" {
+            format!("{}UI/", self.uiPrefix)
+        } else {
+            String::new()
+        };
+        let antialias = if self.stageUI != "normal" {
+            !self.isPixelStage
+        } else {
+            self.ClientPrefs.data.antialiasing
+        };
+        let is_pixel_stage = self.isPixelStage;
+        let placement = CANVAS_WIDTH * 0.35;
+        let center_y = CANVAS_HEIGHT * 0.5;
+        let comboOffset = self.ClientPrefs.data.comboOffset;
+        let daPixelZoom = 6.0;
+
+        let mut rating = self
+            .popup_texture("miss", &ui_folder, is_pixel_stage, antialias)
+            .await
+            .map(|texture| HudPopup::from_texture("miss", texture));
+
+        if let Some(rating) = rating.as_mut() {
+            rating.x = placement - 40.0 + comboOffset[0] as f32;
+            rating.y = center_y - rating.texture.height() * 0.5 - 60.0 - comboOffset[1] as f32;
+            rating.scale = if is_pixel_stage {
+                daPixelZoom * 0.85
+            } else {
+                0.7
+            };
+            rating.acceleration.y = 550.0 * playbackRate * playbackRate;
+            rating.velocity.y = -macroquad::rand::gen_range(140.0, 176.0) * playbackRate;
+            rating.velocity.x = -macroquad::rand::gen_range(0.0, 10.0) * playbackRate;
+            rating.visible = !self.ClientPrefs.data.hideHud && self.showRating;
+            rating.startDelay = self.crochet * 0.001 / playbackRate;
+            rating.fadeDuration = 0.2 / playbackRate;
+        }
+
+        if let Some(rating) = rating {
+            self.comboGroup.push(rating);
+        } else {
+            self.spawn_simple_popup("miss", negative_combo, playbackRate, is_pixel_stage);
+        }
     }
 
     pub async fn popUpScore(&mut self, strumTime: f32, ratingDisabled: bool) {
@@ -8735,12 +8859,21 @@ impl PlayState {
 
         if !self.ClientPrefs.data.comboStacking {
             self.comboGroup.clear();
+            self.textPopups.clear();
         }
 
         let placement = CANVAS_WIDTH * 0.35;
         let center_y = CANVAS_HEIGHT * 0.5;
         let comboOffset = self.ClientPrefs.data.comboOffset;
         let daPixelZoom = 6.0;
+
+        if self.ClientPrefs.data.simplePopups {
+            self.spawn_simple_popup(&daRating.name, self.combo, playbackRate, is_pixel_stage);
+            if !defer_rating {
+                self.updateScoreText();
+            }
+            return;
+        }
 
         // Rating sprite: same placement, scale, acceleration and fade delay as popUpScore().
         let mut rating = self
@@ -9007,6 +9140,7 @@ impl PlayState {
         });
 
         self.comboGroup.retain_mut(|popup| popup.update(elapsed));
+        self.textPopups.retain_mut(|popup| popup.update(elapsed));
 
         if self.scoreTxtTween > 0.0 {
             self.scoreTxtTween = (self.scoreTxtTween - elapsed).max(0.0);
@@ -9054,6 +9188,10 @@ impl PlayState {
         // Judgement popups are underneath the receptors and moving notes.
         for popup in &self.comboGroup {
             popup.draw();
+        }
+        let font = self.selectedFont();
+        for popup in &self.textPopups {
+            popup.draw(font);
         }
 
         self.healthBar.draw();
@@ -9519,32 +9657,34 @@ fn psych_health_after_hit(current: f32, hit_health: f32, multiplier: f32, maximu
     ((current + gain).min(maximum) * 100_000.0).round() / 100_000.0
 }
 
+fn simple_rating_text(rating: &str) -> &'static str {
+    match rating {
+        "perfect" => "Perfect!!!",
+        "sick" => "Sick!!",
+        "good" => "Good!",
+        "bad" => "Bad.",
+        "shit" | "crap" => "Shit.",
+        "miss" => "Miss..",
+        _ => "?",
+    }
+}
+
+fn simple_rating_color(rating: &str) -> Color {
+    match rating {
+        "perfect" => YELLOW,
+        "sick" => Color::new(0.0, 1.0, 1.0, 1.0),
+        "good" => LIME,
+        "bad" => ORANGE,
+        "shit" | "crap" => RED,
+        "miss" => Color::new(204.0 / 255.0, 66.0 / 255.0, 66.0 / 255.0, 1.0),
+        _ => WHITE,
+    }
+}
+
 fn ratingNameForPercent(ratingPercent: f32) -> &'static str {
-    // Keep the exact threshold table and order from Psych Engine's ratingStuff.
-    const RATING_STUFF: [(&str, f32); 10] = [
-        ("You Suck!", 0.2),
-        ("Shit", 0.4),
-        ("Bad", 0.5),
-        ("Bruh", 0.6),
-        ("Meh", 0.69),
-        ("Nice", 0.7),
-        ("Good", 0.8),
-        ("Great", 0.9),
-        ("Sick!", 1.0),
-        ("Perfect!!", 1.0),
-    ];
-
-    if ratingPercent >= 1.0 {
-        return RATING_STUFF[RATING_STUFF.len() - 1].0;
-    }
-
-    for (name, threshold) in RATING_STUFF.iter().take(RATING_STUFF.len() - 1) {
-        if ratingPercent < *threshold {
-            return name;
-        }
-    }
-
-    RATING_STUFF[RATING_STUFF.len() - 1].0
+    // Compatibility helper for the old hardcoded Psych thresholds. The live
+    // rating name comes from the selected Rating Quotes list.
+    rating_quotes::default_rating_name(ratingPercent)
 }
 
 fn averageOf(values: &[f32]) -> f32 {

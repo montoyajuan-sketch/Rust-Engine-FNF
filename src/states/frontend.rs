@@ -108,16 +108,53 @@ stevan--love cats"#;
 pub struct MenuMusic {
     sound: Option<Sound>,
     playing: bool,
+    song: String,
 }
 
 impl MenuMusic {
-    pub async fn load() -> Self {
-        let sound = mod_support::load_sound("assets/music/freakyMenu.ogg")
-            .await
-            .ok();
+    pub async fn load(song: &str) -> Self {
         Self {
-            sound,
+            sound: Self::load_song_sound(song).await,
             playing: false,
+            song: song.to_string(),
+        }
+    }
+
+    async fn load_song_sound(song: &str) -> Option<Sound> {
+        if song.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        // Match the extensions accepted by Menu Song discovery. Custom
+        // variations fall back to the default track when their file is gone.
+        if !song.eq_ignore_ascii_case("default") {
+            for extension in ["ogg", "wav"] {
+                let path = format!("assets/music/freakyMenu-{song}.{extension}");
+                if let Ok(sound) = mod_support::load_sound(&path).await {
+                    return Some(sound);
+                }
+            }
+        }
+        for extension in ["ogg", "wav"] {
+            let path = format!("assets/music/freakyMenu.{extension}");
+            if let Ok(sound) = mod_support::load_sound(&path).await {
+                return Some(sound);
+            }
+        }
+        None
+    }
+
+    /// Switches menu music without touching the title/gameplay state. Missing
+    /// variations fall back to the default track, like Psych's Paths lookup.
+    pub async fn set_song(&mut self, song: &str) {
+        if self.song.eq_ignore_ascii_case(song) {
+            return;
+        }
+        let was_playing = self.playing;
+        self.stop();
+        self.song = song.to_string();
+        self.sound = Self::load_song_sound(song).await;
+        if was_playing {
+            self.start();
         }
     }
 

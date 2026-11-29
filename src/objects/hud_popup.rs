@@ -28,11 +28,41 @@ impl HudPopup {
         isPixelStage: bool,
         antialiasing: bool,
     ) -> Option<Texture2D> {
-        let candidates = [
-            format!("assets/images/{}{}{}.png", uiFolder, name, uiPostfix),
-            format!("assets/images/{}{}.png", name, uiPostfix),
-            format!("assets/images/{}.png", name),
-        ];
+        Self::load_texture_with_prefix(name, "", uiFolder, uiPostfix, isPixelStage, antialiasing)
+            .await
+    }
+
+    /// Loads a judgement sprite from an optional style folder such as
+    /// `ratings/default/`. The regular HUD paths remain as fallbacks so a
+    /// missing style never removes the popup entirely.
+    pub async fn load_texture_with_prefix(
+        name: &str,
+        prefix: &str,
+        uiFolder: &str,
+        uiPostfix: &str,
+        isPixelStage: bool,
+        antialiasing: bool,
+    ) -> Option<Texture2D> {
+        let mut candidates = Vec::with_capacity(7);
+        if !prefix.is_empty() {
+            candidates.push(format!(
+                "assets/images/{}{}{}{}.png",
+                uiFolder, prefix, name, uiPostfix
+            ));
+            candidates.push(format!("assets/images/{}{}{}.png", prefix, name, uiPostfix));
+            candidates.push(format!("assets/images/{}{}.png", prefix, name));
+            candidates.push(format!(
+                "assets/images/pixelUI/{}{}-pixel.png",
+                prefix, name
+            ));
+        }
+        candidates.push(format!(
+            "assets/images/{}{}{}.png",
+            uiFolder, name, uiPostfix
+        ));
+        candidates.push(format!("assets/images/{}{}.png", name, uiPostfix));
+        candidates.push(format!("assets/images/{}.png", name));
+
         for path in candidates {
             if let Ok(texture) = mod_support::load_texture(&path).await {
                 texture.set_filter(if isPixelStage || !antialiasing {

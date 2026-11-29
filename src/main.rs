@@ -460,6 +460,7 @@ async fn main() {
 
     let startup_prefs = ClientPrefsData::load();
     let antialiasing = startup_prefs.antialiasing;
+    let startup_menu_song = startup_prefs.daMenuMusic.clone();
     let mut layout_editor = LayoutEditor::load();
     let mut f2_was_down = false;
 
@@ -467,7 +468,7 @@ async fn main() {
     // loading prompt while Macroquad prepares the title atlas resources.
     let title_coroutine = macroquad::experimental::coroutines::start_coroutine(async move {
         let title = TitleScreen::load(antialiasing).await;
-        let music = MenuMusic::load().await;
+        let music = MenuMusic::load(&startup_menu_song).await;
         (title, music)
     });
     while !title_coroutine.is_done() {
@@ -1412,6 +1413,9 @@ async fn main() {
                 let updated_preferences = menu.data.clone();
                 play_state.ClientPrefs.data = updated_preferences;
                 play_state.applyClientPrefs();
+                menu_music
+                    .set_song(&play_state.ClientPrefs.data.daMenuMusic)
+                    .await;
                 if let Err(error) = play_state.ClientPrefs.data.save() {
                     freeplay.status = error;
                 }
