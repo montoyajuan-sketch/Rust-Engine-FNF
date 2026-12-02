@@ -1,4 +1,5 @@
 pub mod conductor;
+pub mod game_renderer;
 pub mod lua_events;
 pub mod lua_gameplay;
 pub mod lua_input;

@@ -27,6 +27,7 @@ const MAIN_PAGE_LABELS: &[&str] = &[
     "ADJUST DELAY AND COMBO",
     "GRAPHICS",
     "OPTIMIZATION",
+    "GAME RENDERING",
     "VISUALS",
     "GAMEPLAY",
     "CONTROLS",
@@ -38,6 +39,7 @@ const MAIN_PAGE_LABELS: &[&str] = &[
     "ADJUST DELAY AND COMBO",
     "GRAPHICS",
     "OPTIMIZATION",
+    "GAME RENDERING",
     "VISUALS",
     "GAMEPLAY",
     "CONTROLS",
@@ -278,6 +280,7 @@ enum MenuPage {
     Main,
     Graphics,
     Optimization,
+    GameRendering,
     Visuals,
     Gameplay,
     Delay,
@@ -312,6 +315,8 @@ enum BoolKey {
     NoSpawnFunc,
     NoHitFuncs,
     LessBotLag,
+    ClassicRendering,
+    LosslessScreenshots,
     BotplayWatermark,
     BotplayTextFade,
     MissRating,
@@ -372,6 +377,8 @@ enum IntKey {
     Framerate,
     FpsRate,
     MaxNotes,
+    RenderFps,
+    JpegQuality,
     #[cfg(feature = "mobile-controls")]
     MobileControlsMode,
     RatingOffset,
@@ -950,6 +957,40 @@ impl OptionsMenu {
                     99999,
                     1,
                     " Notes",
+                ),
+            ],
+            MenuPage::GameRendering => vec![
+                // JS Engine's Game Renderer menu is video capture. Rust Engine
+                // only ships the 1.20.0 classic path (one screenshot per
+                // frame), so its toggle doubles as the master switch instead
+                // of requiring the unavailable FFmpeg pipe mode.
+                SettingRow::toggle(
+                    "Classic Rendering Mode",
+                    "If checked, singleplayer gameplay is captured with the classic 1.20.0 screenshot renderer.\nFrames are saved inside assets/gameRenders.\nOnly works in singleplayer.",
+                    BoolKey::ClassicRendering,
+                ),
+                SettingRow::int(
+                    "Video Framerate",
+                    "How many FPS the classic renderer should capture.\nThe game is capped to this rate while recording.",
+                    IntKey::RenderFps,
+                    1,
+                    1000,
+                    1,
+                    " FPS",
+                ),
+                SettingRow::toggle(
+                    "Lossless Screenshots",
+                    "If checked, screenshots are saved as PNG.\nOtherwise, they are saved as JPEG.",
+                    BoolKey::LosslessScreenshots,
+                ),
+                SettingRow::int(
+                    "JPEG Quality",
+                    "Quality used for JPEG screenshots.\nThe recommended value is 50.",
+                    IntKey::JpegQuality,
+                    1,
+                    100,
+                    1,
+                    "",
                 ),
             ],
             MenuPage::Visuals => {
@@ -1639,6 +1680,8 @@ impl OptionsMenu {
             BoolKey::NoSpawnFunc => self.data.noSpawnFunc,
             BoolKey::NoHitFuncs => self.data.noHitFuncs,
             BoolKey::LessBotLag => self.data.lessBotLag,
+            BoolKey::ClassicRendering => self.data.ffmpegMode,
+            BoolKey::LosslessScreenshots => self.data.lossless,
             BoolKey::BotplayWatermark => self.data.botplayWatermark,
             BoolKey::BotplayTextFade => self.data.botTxtFade,
             BoolKey::MissRating => self.data.missRating,
@@ -1698,6 +1741,8 @@ impl OptionsMenu {
             BoolKey::NoSpawnFunc => self.data.noSpawnFunc = value,
             BoolKey::NoHitFuncs => self.data.noHitFuncs = value,
             BoolKey::LessBotLag => self.data.lessBotLag = value,
+            BoolKey::ClassicRendering => self.data.ffmpegMode = value,
+            BoolKey::LosslessScreenshots => self.data.lossless = value,
             BoolKey::BotplayWatermark => self.data.botplayWatermark = value,
             BoolKey::BotplayTextFade => self.data.botTxtFade = value,
             BoolKey::MissRating => self.data.missRating = value,
@@ -1795,6 +1840,8 @@ impl OptionsMenu {
             IntKey::Framerate => self.data.framerate,
             IntKey::FpsRate => self.data.fpsRate,
             IntKey::MaxNotes => self.data.maxNotes,
+            IntKey::RenderFps => self.data.targetFPS,
+            IntKey::JpegQuality => self.data.quality,
             #[cfg(feature = "mobile-controls")]
             IntKey::MobileControlsMode => self.data.mobileControlsMode as i32,
             IntKey::RatingOffset => self.data.ratingOffset.round() as i32,
@@ -1810,6 +1857,8 @@ impl OptionsMenu {
             IntKey::Framerate => self.data.framerate = value,
             IntKey::FpsRate => self.data.fpsRate = value.clamp(1, 1000),
             IntKey::MaxNotes => self.data.maxNotes = value.clamp(0, 99999),
+            IntKey::RenderFps => self.data.targetFPS = value.clamp(1, 1000),
+            IntKey::JpegQuality => self.data.quality = value.clamp(1, 100),
             #[cfg(feature = "mobile-controls")]
             IntKey::MobileControlsMode => self.data.mobileControlsMode = value.clamp(0, 5) as u8,
             IntKey::RatingOffset => self.data.ratingOffset = value as f32,
@@ -2143,6 +2192,8 @@ impl OptionsMenu {
             BoolKey::NoSpawnFunc => data.noSpawnFunc,
             BoolKey::NoHitFuncs => data.noHitFuncs,
             BoolKey::LessBotLag => data.lessBotLag,
+            BoolKey::ClassicRendering => data.ffmpegMode,
+            BoolKey::LosslessScreenshots => data.lossless,
             BoolKey::BotplayWatermark => data.botplayWatermark,
             BoolKey::BotplayTextFade => data.botTxtFade,
             BoolKey::MissRating => data.missRating,
@@ -2205,6 +2256,8 @@ impl OptionsMenu {
             IntKey::Framerate => data.framerate,
             IntKey::FpsRate => data.fpsRate,
             IntKey::MaxNotes => data.maxNotes,
+            IntKey::RenderFps => data.targetFPS,
+            IntKey::JpegQuality => data.quality,
             #[cfg(feature = "mobile-controls")]
             IntKey::MobileControlsMode => data.mobileControlsMode as i32,
             IntKey::RatingOffset => data.ratingOffset.round() as i32,
@@ -2276,11 +2329,12 @@ impl OptionsMenu {
             1 => MenuPage::Delay,
             2 => MenuPage::Graphics,
             3 => MenuPage::Optimization,
-            4 => MenuPage::Visuals,
-            5 => MenuPage::Gameplay,
-            6 => MenuPage::Controls,
+            4 => MenuPage::GameRendering,
+            5 => MenuPage::Visuals,
+            6 => MenuPage::Gameplay,
+            7 => MenuPage::Controls,
             #[cfg(feature = "mobile-controls")]
-            7 => MenuPage::MobileControls,
+            8 => MenuPage::MobileControls,
             _ => MenuPage::Main,
         };
         self.open_page(page);
@@ -3092,6 +3146,7 @@ impl OptionsMenu {
         let title = match self.page {
             MenuPage::Graphics => "GRAPHICS SETTINGS",
             MenuPage::Optimization => "OPTIMIZATION SETTINGS",
+            MenuPage::GameRendering => "GAME RENDERING SETTINGS",
             MenuPage::Visuals => "VISUALS SETTINGS",
             MenuPage::Gameplay => "GAMEPLAY SETTINGS",
             MenuPage::Controls => "CONTROLS",
@@ -4416,7 +4471,7 @@ mod tests {
             .split("MenuPage::Optimization =>")
             .nth(1)
             .expect("Optimization page exists")
-            .split("MenuPage::Visuals =>")
+            .split("MenuPage::GameRendering =>")
             .next()
             .expect("Optimization page is bounded");
         assert_eq!(page.matches("SettingRow::").count(), 11);
@@ -4452,6 +4507,49 @@ mod tests {
         }
         assert!(MAIN_PAGE_LABELS.contains(&"OPTIMIZATION"));
         assert!(source.contains("MenuPage::Optimization => \"OPTIMIZATION SETTINGS\""));
+    }
+
+    #[test]
+    fn game_rendering_page_only_exposes_the_classic_renderer_options() {
+        let source = include_str!("options.rs");
+        let page = source
+            .split("MenuPage::GameRendering =>")
+            .nth(1)
+            .expect("Game Rendering page exists")
+            .split("MenuPage::Visuals =>")
+            .next()
+            .expect("Game Rendering page is bounded");
+        assert_eq!(page.matches("SettingRow::").count(), 4);
+        for exact in [
+            "\"Classic Rendering Mode\"",
+            "\"Video Framerate\"",
+            "\"Lossless Screenshots\"",
+            "\"JPEG Quality\"",
+            "assets/gameRenders",
+        ] {
+            assert!(page.contains(exact), "missing {exact}");
+        }
+        // FFmpeg-only options (bitrate, encoder, output path, GC rate) must
+        // not appear because Rust Engine only ships the screenshot renderer.
+        for absent in [
+            "Video Bitrate",
+            "Video Encoder",
+            "Output Path",
+            "Garbage Collection Rate",
+            "Unlock Framerate",
+        ] {
+            assert!(!page.contains(absent), "unexpected {absent}");
+        }
+        for key in [
+            "BoolKey::ClassicRendering",
+            "BoolKey::LosslessScreenshots",
+            "IntKey::RenderFps",
+            "IntKey::JpegQuality",
+        ] {
+            assert!(page.contains(key), "missing {key}");
+        }
+        assert!(MAIN_PAGE_LABELS.contains(&"GAME RENDERING"));
+        assert!(source.contains("MenuPage::GameRendering => \"GAME RENDERING SETTINGS\""));
     }
 
     #[test]

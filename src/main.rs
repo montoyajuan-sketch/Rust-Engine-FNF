@@ -6,7 +6,8 @@ mod objects;
 mod states;
 mod transitions;
 
-use crate::canvas::set_canvas_camera;
+use crate::backend::game_renderer::{LegacyGameRenderer, LegacyRenderSettings};
+use crate::canvas::{current_viewport, set_canvas_camera};
 use macroquad::audio::set_master_volume;
 use macroquad::prelude::*;
 use objects::game_camera::CameraPoint;
@@ -604,6 +605,7 @@ async fn main() {
     let mut options_return_to_game = false;
     let mut options_return_to_main_menu = false;
     let mut performance_overlay = PerformanceOverlay::default();
+    let mut legacy_renderer = LegacyGameRenderer::default();
     let mut gamepad_input = GamepadInput::default();
     set_master_volume(play_state.ClientPrefs.data.masterVolume);
 
@@ -2709,6 +2711,30 @@ async fn main() {
                 }
             }
         }
+        // Classic rendering keeps the camera view, the note field and the
+        // regular HUD, but not editor/touch/performance overlays. Capture
+        // happens before those helpers draw on top of the gameplay frame.
+        let prefs = &play_state.ClientPrefs.data;
+        legacy_renderer.prepare(
+            &play_state.songName,
+            LegacyRenderSettings {
+                enabled: prefs.ffmpegMode,
+                target_fps: prefs.targetFPS,
+                lossless: prefs.lossless,
+                quality: prefs.quality,
+            },
+            // The classic renderer is a singleplayer feature and must never
+            // save frames from an online match.
+            !online_game_active
+                && !play_state.onlineMultiplayer
+                && play_state.songLoaded
+                && play_state.songStarted,
+        );
+        if legacy_renderer.is_recording() && !play_state.paused {
+            let frame = get_screen_data();
+            legacy_renderer.capture(&frame, current_viewport());
+        }
+
         layout_editor.draw_overlay(&gameplay_layout_items());
         #[cfg(feature = "mobile-controls")]
         mobile_controls.draw(&play_state.ClientPrefs.data);
@@ -2718,6 +2744,11 @@ async fn main() {
         }
         set_canvas_camera();
         performance_overlay.draw(&play_state.ClientPrefs.data);
+        // While a render is running, the capture framerate owns the frame
+        // limit so the output sequence matches the requested FPS.
+        if let Some(limit) = legacy_renderer.frame_limit() {
+            PERFORMANCE_FRAME_LIMIT_FPS.store(limit, Ordering::Relaxed);
+        }
         pace_frame();
         next_frame().await;
     }

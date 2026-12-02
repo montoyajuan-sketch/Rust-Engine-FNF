@@ -98,6 +98,16 @@ pub struct ClientPrefsData {
     pub lessBotLag: bool,
     /// JS Engine "Max Rendered Notes": 0 means unlimited.
     pub maxNotes: i32,
+    /// JS Engine "Classic Rendering Mode" (`ffmpegMode` + `oldFFmpegMode` in
+    /// the original save). Rust Engine only implements the classic screenshot
+    /// path, so this single toggle enables singleplayer gameplay capture.
+    pub ffmpegMode: bool,
+    /// Capture/output framerate used by the classic renderer.
+    pub targetFPS: i32,
+    /// Saves PNG screenshots instead of the default JPEG frames.
+    pub lossless: bool,
+    /// JPEG quality used by the classic renderer.
+    pub quality: i32,
     /// Hides the BOTPLAY watermark when Botplay is active.
     pub botplayWatermark: bool,
     /// Fades the BOTPLAY watermark in and out instead of leaving it static.
@@ -244,6 +254,10 @@ impl Default for ClientPrefsData {
             noHitFuncs: false,
             lessBotLag: false,
             maxNotes: 0,
+            ffmpegMode: false,
+            targetFPS: 60,
+            lossless: false,
+            quality: 50,
             botplayWatermark: true,
             botTxtFade: true,
             missRating: false,
@@ -428,6 +442,10 @@ mod tests {
         assert!(!prefs.noHitFuncs);
         assert!(!prefs.lessBotLag);
         assert_eq!(prefs.maxNotes, 0);
+        assert!(!prefs.ffmpegMode);
+        assert_eq!(prefs.targetFPS, 60);
+        assert!(!prefs.lossless);
+        assert_eq!(prefs.quality, 50);
         assert!(prefs.botplayWatermark);
         assert!(prefs.botTxtFade);
         assert_eq!(prefs.fpsRate, 1);
@@ -467,6 +485,10 @@ mod tests {
         prefs.noHitFuncs = true;
         prefs.lessBotLag = true;
         prefs.maxNotes = 500;
+        prefs.ffmpegMode = true;
+        prefs.targetFPS = 120;
+        prefs.lossless = true;
+        prefs.quality = 75;
         prefs.botplayWatermark = false;
         prefs.botTxtFade = false;
         prefs.fpsRate = 30;
@@ -511,6 +533,10 @@ mod tests {
         assert!(restored.noHitFuncs);
         assert!(restored.lessBotLag);
         assert_eq!(restored.maxNotes, 500);
+        assert!(restored.ffmpegMode);
+        assert_eq!(restored.targetFPS, 120);
+        assert!(restored.lossless);
+        assert_eq!(restored.quality, 75);
         assert!(!restored.botplayWatermark);
         assert!(!restored.botTxtFade);
         assert_eq!(restored.fpsRate, 30);

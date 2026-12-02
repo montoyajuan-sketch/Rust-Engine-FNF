@@ -15,7 +15,7 @@ quad-snd = { path = "vendor/quad-snd" }
 
 [dependencies]
 macroquad = { version = "0.4.16", features = ["audio"] }
-image = { version = "0.24", default-features = false, features = ["png"] }
+image = { version = "0.24", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 mlua = { version = "0.12.2", features = ["lua51", "vendored", "send"] }
