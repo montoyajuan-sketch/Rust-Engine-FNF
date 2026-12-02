@@ -1214,6 +1214,9 @@ pub struct PlayState {
     pub songPercent: f32,
     pub songLength: f32,
     pub songPosition: f32,
+    /// Fixed simulation step while the classic renderer is capturing. `None`
+    /// lets the song follow the real audio clock.
+    renderStepSeconds: Option<f32>,
     lastHealthIconBeat: i64,
     pub songName: String,
     pub difficultyName: String,
@@ -1550,6 +1553,7 @@ impl PlayState {
             songPercent: 0.0,
             songLength: song_length.max(0.0),
             songPosition: 0.0,
+            renderStepSeconds: None,
             lastHealthIconBeat: -1,
             songName: song_name.to_string(),
             difficultyName: "Normal".to_string(),
@@ -7091,18 +7095,30 @@ impl PlayState {
         if let Some(clock) = self.audioPlaybacks.first() {
             // The instrumental clock is authoritative for song completion.
             // Chart section lengths are only an estimate and can differ from
-            // the actual encoded audio duration.
+            // the actual encoded audio duration. Keep reading the duration
+            // even while rendering, where the position itself is fixed-step.
             let audio_length_ms = (clock.duration_seconds() * 1000.0) as f32;
             if audio_length_ms.is_finite() && audio_length_ms > 0.0 {
                 self.songLength = audio_length_ms;
             }
-            self.songPosition = (clock.position_seconds() * 1000.0) as f32;
-        } else {
-            self.songPosition += elapsed * 1000.0 * self.playbackRate.max(0.0);
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.songPosition += elapsed * 1000.0 * self.playbackRate.max(0.0);
+
+        if let Some(step) = self.renderStepSeconds {
+            // Classic rendering advances the song by one fixed simulation
+            // step per captured frame. Real time (and the muted audio clock)
+            // must not decide how far the chart moves.
+            self.songPosition += step * 1000.0 * self.playbackRate.max(0.0);
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(clock) = self.audioPlaybacks.first() {
+                self.songPosition = (clock.position_seconds() * 1000.0) as f32;
+            } else {
+                self.songPosition += elapsed * 1000.0 * self.playbackRate.max(0.0);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.songPosition += elapsed * 1000.0 * self.playbackRate.max(0.0);
+            }
         }
 
         while self.currentCameraEvent < self.cameraEvents.len()
@@ -8550,6 +8566,34 @@ impl PlayState {
         }
 
         set_canvas_camera();
+    }
+
+    /// Enables or disables the fixed simulation step used by the classic
+    /// renderer. While active, each captured frame advances the song by
+    /// exactly `step_seconds` and the real stems are muted so the audio clock
+    /// cannot drive gameplay. This mirrors JS Engine's `ffmpegMode`.
+    pub fn set_render_step(&mut self, step_seconds: Option<f32>) {
+        let was_rendering = self.renderStepSeconds.is_some();
+        let now_rendering = step_seconds.is_some();
+        self.renderStepSeconds = step_seconds;
+        if now_rendering && !was_rendering {
+            self.set_song_audio_volume(0.0);
+        } else if was_rendering && !now_rendering {
+            self.set_song_audio_volume(1.0);
+        }
+    }
+
+    fn set_song_audio_volume(&self, volume: f32) {
+        for sound in [
+            self.instrumental.as_ref(),
+            self.vocals.as_ref(),
+            self.opponentVocals.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            set_sound_volume(sound, volume);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

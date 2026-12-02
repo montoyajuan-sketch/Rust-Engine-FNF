@@ -612,8 +612,20 @@ async fn main() {
     loop {
         gamepad_input.update();
         play_state.set_lua_gamepad_input(gamepad_input);
-        let elapsed = get_frame_time();
-        performance_overlay.update(elapsed);
+        let real_elapsed = get_frame_time();
+        performance_overlay.update(real_elapsed);
+        // JS Engine forces `elapsed = 1 / targetFPS` while rendering. Doing
+        // the same here decouples the chart from the real clock, so each
+        // captured screenshot represents exactly one video frame even when
+        // encoding takes longer than 16 ms.
+        if !play_state.songLoaded {
+            legacy_renderer.stop();
+        }
+        let render_step = legacy_renderer
+            .fixed_step_seconds()
+            .filter(|_| play_state.songLoaded);
+        play_state.set_render_step(render_step);
+        let elapsed = render_step.unwrap_or(real_elapsed);
 
         // Text fields own the keyboard completely. Do not let F2 or global
         // editor shortcuts steal keystrokes while the user is typing.

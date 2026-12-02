@@ -6,15 +6,18 @@
 //! gameplay frame is cropped to the 16:9 canvas and written to
 //! `assets/gameRenders/<song>/` so it can be assembled into a video later.
 //!
-//! Recording only affects the presentation frame cap. Song time and audio keep
-//! using the elapsed frame time, so capture never changes gameplay sync.
+//! Recording uses the same fixed simulation step as JS Engine: while a render
+//! is active, each captured frame advances the song by exactly
+//! `1 / target_fps` seconds instead of the real elapsed time. The game may
+//! therefore render slower than real time, but the resulting screenshot
+//! sequence still plays back at the requested framerate.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use image::ColorType;
-use image::codecs::jpeg::JpegEncoder;
+use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
 use macroquad::prelude::{Image, Rect};
 
 pub const RENDER_OUTPUT_ROOT: &str = "assets/gameRenders";
@@ -80,6 +83,15 @@ impl LegacyGameRenderer {
         self.session
             .as_ref()
             .map(|session| session.settings.target_fps() as u32)
+    }
+
+    /// Simulation step for the frame currently being rendered. During a
+    /// recording the song must advance by exactly this much per screenshot,
+    /// regardless of how long the JPEG/PNG encode takes in real time.
+    pub fn fixed_step_seconds(&self) -> Option<f32> {
+        self.session
+            .as_ref()
+            .map(|session| 1.0 / session.settings.target_fps() as f32)
     }
 
     pub fn stop(&mut self) {
@@ -266,8 +278,10 @@ fn save_frame(path: &Path, image: &Image, settings: LegacyRenderSettings) -> Res
         let file = fs::File::create(path)
             .map_err(|error| format!("no se pudo crear {}: {error}", path.display()))?;
         let mut writer = std::io::BufWriter::new(file);
-        JpegEncoder::new_with_quality(&mut writer, settings.jpeg_quality())
-            .encode(&rgb, width, height, ColorType::Rgb8)
+        // `image`'s JPEG encoder takes ~150 ms per 720p frame; jpeg-encoder
+        // does the same work in ~35 ms, which keeps the render practical.
+        JpegEncoder::new(&mut writer, settings.jpeg_quality())
+            .encode(&rgb, width as u16, height as u16, JpegColorType::Rgb)
             .map_err(|error| format!("no se pudo codificar {}: {error}", path.display()))?;
         writer
             .flush()
@@ -324,6 +338,30 @@ mod tests {
         };
         assert_eq!(settings.target_fps(), 1000);
         assert_eq!(settings.jpeg_quality(), 100);
+    }
+
+    #[test]
+    fn fixed_step_matches_the_requested_framerate() {
+        let directory = temp_dir("fixed-step");
+        let mut renderer = LegacyGameRenderer::default();
+        assert_eq!(renderer.fixed_step_seconds(), None);
+        renderer.session = Some(RenderSession {
+            song: "Test".to_string(),
+            directory: directory.clone(),
+            settings: LegacyRenderSettings {
+                enabled: true,
+                target_fps: 60,
+                lossless: false,
+                quality: 50,
+            },
+            next_frame: 0,
+        });
+        let step = renderer.fixed_step_seconds().expect("render step");
+        assert!((step - 1.0 / 60.0).abs() < 1e-6);
+        renderer.session.as_mut().unwrap().settings.target_fps = 120;
+        let step = renderer.fixed_step_seconds().expect("render step");
+        assert!((step - 1.0 / 120.0).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

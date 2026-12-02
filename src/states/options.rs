@@ -971,7 +971,7 @@ impl OptionsMenu {
                 ),
                 SettingRow::int(
                     "Video Framerate",
-                    "How many FPS the classic renderer should capture.\nThe game is capped to this rate while recording.",
+                    "How many FPS the classic renderer should capture.\nWhile recording, each frame advances the song by exactly 1/FPS,\nso the screenshots always play back at this rate.",
                     IntKey::RenderFps,
                     1,
                     1000,
