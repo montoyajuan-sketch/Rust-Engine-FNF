@@ -1299,7 +1299,11 @@ pub struct PlayState {
     pub statsTxt: HudText,
     npsWindow: Vec<f32>,
     npsValue: f32,
+    maxNPS: f32,
     renderedNotes: usize,
+    maxRenderedNotes: usize,
+    skippedNotes: usize,
+    maxSkippedNotes: usize,
     pub comboGroup: Vec<HudPopup>,
     /// Text fallbacks for Miss Rating and Simple Rating Popups.
     pub textPopups: Vec<HudTextPopup>,
@@ -1536,8 +1540,9 @@ impl PlayState {
             32,
         );
 
-        let mut statsTxt = HudText::new(14.0, 180.0, 400.0, "", 18);
-        statsTxt.alignment = HudTextAlign::Left;
+        // JS Engine's renderedTxt: 32px VCR, centered on the HUD width and
+        // outlined 1.25. Positioned in resizeHud() next to the health bar.
+        let mut statsTxt = HudText::new(0.0, 0.0, CANVAS_WIDTH, "", 32);
         statsTxt.borderSize = 1.25;
         statsTxt.visible = false;
 
@@ -1624,7 +1629,11 @@ impl PlayState {
             statsTxt,
             npsWindow: Vec::new(),
             npsValue: 0.0,
+            maxNPS: 0.0,
             renderedNotes: 0,
+            maxRenderedNotes: 0,
+            skippedNotes: 0,
+            maxSkippedNotes: 0,
             comboGroup: Vec::new(),
             textPopups: Vec::new(),
             popupTextures: HashMap::new(),
@@ -4506,7 +4515,11 @@ impl PlayState {
         self.botplaySine = 0.0;
         self.npsWindow.clear();
         self.npsValue = 0.0;
+        self.maxNPS = 0.0;
         self.renderedNotes = 0;
+        self.maxRenderedNotes = 0;
+        self.skippedNotes = 0;
+        self.maxSkippedNotes = 0;
         self.scoreTxtTween = 0.0;
 
         // Recalculate positions from the current client preferences, not from
@@ -6080,7 +6093,8 @@ impl PlayState {
         self.combo += 1;
         self.maxCombo = self.maxCombo.max(self.combo);
         if sustainLength <= 0.0 {
-            self.npsWindow.push(self.songPosition);
+            // JS Engine stores hits in npsMap keyed by round(songPosition).
+            self.npsWindow.push(self.songPosition.round());
         }
         if opponent_play {
             self.iconP2.bump(1.15);
@@ -8397,6 +8411,7 @@ impl PlayState {
         };
         let max_notes = self.ClientPrefs.data.maxNotes.max(0) as usize;
         let mut rendered_notes = 0usize;
+        let mut skipped_notes = 0usize;
         for note in &self.notes[visible_notes] {
             if note.missed {
                 continue;
@@ -8423,7 +8438,8 @@ impl PlayState {
                 // onscreen limit is reached; Rust keeps the chart loaded but
                 // stops drawing the surplus notes.
                 if max_notes > 0 && rendered_notes >= max_notes {
-                    break;
+                    skipped_notes += 1;
+                    continue;
                 }
                 let lane = note.noteData.min(3);
                 let isHurt = note.noteType == "Hurt Note";
@@ -8484,6 +8500,9 @@ impl PlayState {
             }
         }
         self.renderedNotes = rendered_notes;
+        self.maxRenderedNotes = self.maxRenderedNotes.max(rendered_notes);
+        self.skippedNotes = skipped_notes;
+        self.maxSkippedNotes = self.maxSkippedNotes.max(skipped_notes);
 
         // FunkinCrew Strumline uses zIndex 40 for hold covers: above note
         // heads/trails, but below note splashes (zIndex 50).
@@ -8647,7 +8666,11 @@ impl PlayState {
         self.songPosition = 0.0;
         self.npsWindow.clear();
         self.npsValue = 0.0;
+        self.maxNPS = 0.0;
         self.renderedNotes = 0;
+        self.maxRenderedNotes = 0;
+        self.skippedNotes = 0;
+        self.maxSkippedNotes = 0;
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -8746,14 +8769,16 @@ impl PlayState {
             str = format!("{} ({:.2}%) - {}", str, percent, self.ratingFC);
         }
 
-        self.scoreTxt.text = if !self.instakillOnMiss {
-            format!(
-                "Score: {} | Misses: {} | Rating: {}",
-                self.songScore, self.songMisses, str
-            )
-        } else {
-            format!("Score: {} | Rating: {}", self.songScore, str)
-        };
+        self.scoreTxt.text = score_hud_text(
+            self.songScore,
+            self.songMisses,
+            &str,
+            self.instakillOnMiss,
+            self.ClientPrefs.data.showNPS,
+            self.cpuControlled && self.ClientPrefs.data.botplayWatermark,
+            self.npsValue,
+            self.maxNPS,
+        );
     }
 
     pub fn fullComboFunction(&mut self) {
@@ -9234,6 +9259,18 @@ impl PlayState {
         self.scoreTxt.size = if self.isPixelStage { 18 } else { 20 };
         self.scoreTxt.visible = !self.ClientPrefs.data.hideHud;
 
+        // JS Engine's renderedTxt sits at healthBarBG.y - 50, or healthBar.y
+        // + 50 with downscroll. Rust's healthBar.y matches healthBarBG.y, while
+        // JS creates the fill bar 4px below it.
+        self.statsTxt.x = 0.0;
+        self.statsTxt.width = width;
+        self.statsTxt.size = 32;
+        self.statsTxt.y = if self.ClientPrefs.data.downScroll {
+            self.healthBar.y + 54.0
+        } else {
+            self.healthBar.y - 50.0
+        };
+
         self.scoreTxtOriginY = if self.ClientPrefs.data.downScroll {
             120.0
         } else {
@@ -9290,23 +9327,32 @@ impl PlayState {
         self.healthBar.updateValue(self.displayedHealth);
 
         if !self.paused {
-            let cutoff = self.songPosition - 1000.0;
-            self.npsWindow.retain(|hit| *hit > cutoff);
+            // JS Engine keeps hits whose time + 1000 >= round(songPosition).
+            let nps_time = self.songPosition.round();
+            self.npsWindow.retain(|hit| *hit + 1000.0 >= nps_time);
             self.npsValue = self.npsWindow.len() as f32;
+            self.maxNPS = self.maxNPS.max(self.npsValue);
         }
+        // JS Engine rebuilds scoreTxt every frame, so NPS decays even while no
+        // notes are being hit.
+        self.updateScoreText();
 
-        let mut stats = String::new();
-        if self.ClientPrefs.data.showNPS {
-            stats.push_str(&format!("NPS: {:.1}", self.npsValue));
-        }
-        if self.ClientPrefs.data.showRenderedNotes {
-            if !stats.is_empty() {
-                stats.push('\n');
-            }
-            stats.push_str(&format!("Notes: {}", self.renderedNotes));
-        }
-        self.statsTxt.text = stats;
-        self.statsTxt.visible = !self.ClientPrefs.data.hideHud && !self.statsTxt.text.is_empty();
+        let total_notes = self.notes.len()
+            + self
+                .notes
+                .iter()
+                .filter(|note| note.sustainLength > 0.0)
+                .count();
+        self.statsTxt.text = rendered_notes_hud_text(
+            self.renderedNotes,
+            self.skippedNotes,
+            self.maxRenderedNotes,
+            self.maxSkippedNotes,
+            total_notes,
+            self.ClientPrefs.data.ffmpegMode,
+        );
+        self.statsTxt.visible =
+            !self.ClientPrefs.data.hideHud && self.ClientPrefs.data.showRenderedNotes;
 
         if self.botplayTxt.visible {
             if self.ClientPrefs.data.botTxtFade {
@@ -9990,6 +10036,74 @@ fn formatMoney(value: f32) -> String {
     }
 }
 
+/// Builds the score line shared with JS Engine's `updateScore`.
+fn score_hud_text(
+    score: i32,
+    misses: i32,
+    rating: &str,
+    instakill: bool,
+    show_nps: bool,
+    bot_prefix: bool,
+    nps: f32,
+    max_nps: f32,
+) -> String {
+    let nps_string = if show_nps {
+        format!(
+            " | {}NPS/Max: {}/{}",
+            if bot_prefix { "Bot " } else { "" },
+            formatMoney(nps),
+            formatMoney(max_nps)
+        )
+    } else {
+        String::new()
+    };
+
+    if instakill {
+        format!(
+            "Score: {}{} | Rating: {}",
+            formatMoney(score as f32),
+            nps_string,
+            rating
+        )
+    } else {
+        format!(
+            "Score: {} | Misses: {}{} | Rating: {}",
+            formatMoney(score as f32),
+            formatMoney(misses as f32),
+            nps_string,
+            rating
+        )
+    }
+}
+
+/// Builds JS Engine's `renderedTxt`: render mode reports the current and peak
+/// rendered notes plus the chart total; normal play also reports skipped notes.
+fn rendered_notes_hud_text(
+    rendered: usize,
+    skipped: usize,
+    max_rendered: usize,
+    max_skipped: usize,
+    total: usize,
+    classic_rendering: bool,
+) -> String {
+    if classic_rendering {
+        format!(
+            "Rendered Notes: {}/{}/{}",
+            formatMoney(rendered as f32),
+            formatMoney(max_rendered as f32),
+            formatMoney(total as f32)
+        )
+    } else {
+        format!(
+            "Rendered/Skipped: {}/{}/{}/{}",
+            formatMoney(rendered as f32),
+            formatMoney(skipped as f32),
+            formatMoney(max_rendered as f32),
+            formatMoney(max_skipped as f32)
+        )
+    }
+}
+
 fn time_bar_shows_text(kind: &str) -> bool {
     kind != "Disabled"
 }
@@ -10048,16 +10162,17 @@ fn formatTime(seconds: u32) -> String {
 mod tests {
     use super::{
         active_note_start, automatic_strum_side, bf_icon_style_name, equipped_skin_character_name,
-        health_bar_texture_for_style, is_hidden_opponent_effect, lua_font_asset_path,
+        formatMoney, health_bar_texture_for_style, is_hidden_opponent_effect, lua_font_asset_path,
         ms_popup_color, note_time_prefix_len, online_is_local_note, online_note_strum_side,
         opponent_side_alpha, parse_event_bool, parse_event_number, parse_screen_shake_pair,
         parse_strum_tween_target, psych_botplay_note_ready, psych_health_after_hit,
         psych_health_after_miss, psych_health_after_opponent_drain,
         psych_health_icon_beat_rotation, psych_health_icon_frames, psych_note_strum_side,
-        psych_scroll_speed, psych_step_at_position, ratingNameForPercent, resolve_lua_tween_target,
-        set_bar_background_script_property, set_bar_script_property, smooth_health_step,
-        time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text, time_bar_text,
-        translate_psych_shader_source, trim_receptor_effects, visible_note_range,
+        psych_scroll_speed, psych_step_at_position, ratingNameForPercent, rendered_notes_hud_text,
+        resolve_lua_tween_target, score_hud_text, set_bar_background_script_property,
+        set_bar_script_property, smooth_health_step, time_bar_shows_bar, time_bar_shows_song_name,
+        time_bar_shows_text, time_bar_text, translate_psych_shader_source, trim_receptor_effects,
+        visible_note_range,
     };
     use crate::backend::BpmChange;
     use crate::backend::song::ChartNote;
@@ -10711,5 +10826,77 @@ mod tests {
     #[test]
     fn script_step_returns_zero_before_the_song_starts() {
         assert_eq!(psych_step_at_position(-500.0, 120.0, &[]), 0);
+    }
+
+    #[test]
+    fn hud_numbers_use_js_engine_thousands_separators() {
+        assert_eq!(formatMoney(0.0), "0");
+        assert_eq!(formatMoney(999.0), "999");
+        assert_eq!(formatMoney(1_000.0), "1,000");
+        assert_eq!(formatMoney(1_234_567.4), "1,234,567");
+        assert_eq!(formatMoney(-1_200.0), "-1,200");
+    }
+
+    #[test]
+    fn score_line_matches_js_engine_nps_segment() {
+        assert_eq!(
+            score_hud_text(
+                123_450,
+                12,
+                "Sick! (99.50%) - SFC",
+                false,
+                true,
+                true,
+                12.0,
+                24.0,
+            ),
+            "Score: 123,450 | Misses: 12 | Bot NPS/Max: 12/24 | Rating: Sick! (99.50%) - SFC"
+        );
+        assert_eq!(
+            score_hud_text(
+                1_000,
+                0,
+                "Perfect!! (100.00%) - SFC",
+                false,
+                true,
+                false,
+                7.0,
+                9.0
+            ),
+            "Score: 1,000 | Misses: 0 | NPS/Max: 7/9 | Rating: Perfect!! (100.00%) - SFC"
+        );
+        assert_eq!(
+            score_hud_text(
+                1_000,
+                0,
+                "Perfect!! (100.00%) - SFC",
+                false,
+                false,
+                true,
+                7.0,
+                9.0
+            ),
+            "Score: 1,000 | Misses: 0 | Rating: Perfect!! (100.00%) - SFC"
+        );
+    }
+
+    #[test]
+    fn score_line_omits_misses_during_instakill() {
+        assert_eq!(
+            score_hud_text(500, 3, "Good (80.00%) - FC", true, true, false, 4.0, 8.0),
+            "Score: 500 | NPS/Max: 4/8 | Rating: Good (80.00%) - FC"
+        );
+    }
+
+    #[test]
+    fn rendered_notes_line_matches_js_engine_render_and_play_formats() {
+        assert_eq!(
+            rendered_notes_hud_text(12, 3, 30, 5, 1_234, true),
+            "Rendered Notes: 12/30/1,234"
+        );
+        assert_eq!(
+            rendered_notes_hud_text(12, 3, 30, 5, 1_234, false),
+            "Rendered/Skipped: 12/3/30/5"
+        );
     }
 }
