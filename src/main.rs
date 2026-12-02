@@ -2,6 +2,7 @@
 mod app_icon;
 mod backend;
 mod canvas;
+mod cli;
 mod objects;
 mod states;
 mod transitions;
@@ -141,6 +142,41 @@ async fn select_and_load_song(play_state: &mut PlayState, loading_screen: &Loadi
         }
     }
     false
+}
+
+/// Resolves `--song`/`--difficulty` against the same Freeplay catalog used by
+/// the menus and loads the selected chart. Errors are reported to stderr by
+/// the caller so an automated launch never silently falls back to the title.
+async fn load_cli_song(
+    play_state: &mut PlayState,
+    loading_screen: &mut LoadingScreen,
+    song_query: &str,
+    difficulty_query: Option<&str>,
+) -> Result<(), String> {
+    let catalog = states::freeplay::load_catalog()?;
+    let song = cli::find_song(&catalog, song_query).ok_or_else(|| {
+        format!("No se encontro la cancion '{song_query}' en el catalogo de Freeplay.")
+    })?;
+    let difficulty = cli::select_difficulty(song, difficulty_query)?;
+
+    println!(
+        "CLI: iniciando '{}' [{}] ({})",
+        song.name,
+        difficulty.name,
+        difficulty.chart_path.display()
+    );
+
+    play_state.stopSongAudio();
+    loading_screen.draw(&format!("LOADING {}...", song.name.to_uppercase()), 0.05);
+    pace_frame();
+    next_frame().await;
+    play_state
+        .loadSongFromJsonWithLoading(&difficulty.chart_path, loading_screen)
+        .await?;
+    loading_screen.draw("READY!", 1.0);
+    pace_frame();
+    next_frame().await;
+    Ok(())
 }
 
 static PERFORMANCE_FRAME_LIMIT_FPS: AtomicU32 = AtomicU32::new(60);
@@ -455,11 +491,30 @@ async fn main() {
     let mods = backend::mod_support::initialize();
     println!("Mods: {}", mods.status_line());
 
+    let launch_options = match cli::LaunchOptions::parse(std::env::args().skip(1)) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("Error de linea de comandos: {error}");
+            eprintln!();
+            eprintln!("{}", cli::HELP);
+            std::process::exit(2);
+        }
+    };
+    if launch_options.help {
+        println!("{}", cli::HELP);
+        return;
+    }
+
     // Request 1 ms timer granularity so the custom 120/144/240 FPS limiter
     // does not inherit Windows' coarse default Sleep resolution.
     let _timer_resolution = TimerResolutionGuard::new();
 
-    let startup_prefs = ClientPrefsData::load();
+    let mut startup_prefs = ClientPrefsData::load();
+    launch_options.apply_to_prefs(&mut startup_prefs);
+    if launch_options.exit_after_render && !startup_prefs.ffmpegMode {
+        eprintln!("Error: --exit-after-render requiere Classic Rendering Mode. Agrega --render.");
+        std::process::exit(2);
+    }
     let antialiasing = startup_prefs.antialiasing;
     let startup_menu_song = startup_prefs.daMenuMusic.clone();
     let mut layout_editor = LayoutEditor::load();
@@ -609,6 +664,29 @@ async fn main() {
     let mut gamepad_input = GamepadInput::default();
     set_master_volume(play_state.ClientPrefs.data.masterVolume);
 
+    // `--song` bypasses the title and Freeplay menus entirely. The chart is
+    // resolved against the same catalog the menus use, so modded weeks and
+    // difficulty names behave exactly like a manual launch.
+    let mut cli_render_started = false;
+    if let Some(song_query) = launch_options.song.as_deref() {
+        menu_music.stop();
+        title_screen = None;
+        main_menu = None;
+        if let Err(error) = load_cli_song(
+            &mut play_state,
+            &mut loading_screen,
+            song_query,
+            launch_options.difficulty.as_deref(),
+        )
+        .await
+        {
+            eprintln!("Error al iniciar la cancion: {error}");
+            std::process::exit(2);
+        }
+        transition_gameplay(&mut play_state, &mut loading_screen, WipeDirection::Reveal).await;
+        in_freeplay = false;
+    }
+
     loop {
         gamepad_input.update();
         play_state.set_lua_gamepad_input(gamepad_input);
@@ -626,6 +704,14 @@ async fn main() {
             .filter(|_| play_state.songLoaded);
         play_state.set_render_step(render_step);
         let elapsed = render_step.unwrap_or(real_elapsed);
+
+        // The song-end/results path `continue`s before the capture block, so
+        // exit here on the first frame after a started render. The final
+        // screenshot was already written on the previous iteration.
+        if launch_options.exit_after_render && cli_render_started && !play_state.songStarted {
+            println!("CLI: captura clasica terminada");
+            return;
+        }
 
         // Text fields own the keyboard completely. Do not let F2 or global
         // editor shortcuts steal keystrokes while the user is typing.
@@ -803,6 +889,12 @@ async fn main() {
                     }
                     in_freeplay = false;
                 } else {
+                    // Direct CLI launches and the chart picker can reach
+                    // Results without ever building the Freeplay menu.
+                    if !freeplay_loaded {
+                        freeplay = FreeplayState::load().await;
+                        freeplay_loaded = true;
+                    }
                     menu_music.start();
                     in_freeplay = true;
                     transition_freeplay(&mut freeplay, &mut loading_screen, WipeDirection::Reveal)
@@ -2745,6 +2837,12 @@ async fn main() {
         if legacy_renderer.is_recording() && !play_state.paused {
             let frame = get_screen_data();
             legacy_renderer.capture(&frame, current_viewport());
+        }
+
+        if launch_options.exit_after_render && legacy_renderer.is_recording() && !cli_render_started
+        {
+            println!("CLI: captura clasica iniciada");
+            cli_render_started = true;
         }
 
         layout_editor.draw_overlay(&gameplay_layout_items());

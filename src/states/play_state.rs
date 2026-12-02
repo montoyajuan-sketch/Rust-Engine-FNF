@@ -5721,7 +5721,15 @@ impl PlayState {
         self.healthLoss = self.ClientPrefs.data.healthloss;
         self.instakillOnMiss = self.ClientPrefs.data.instakill;
         self.practiceMode = self.ClientPrefs.data.practice;
-        self.cpuControlled = self.ClientPrefs.data.botplay;
+        // JS Engine forces botplay while ffmpegMode is on (`create()` does
+        // `if (ffmpegMode) cpuControlled = true;`), so a render never depends
+        // on the user hitting notes or on the Botplay preference. Online
+        // matches are excluded because the classic renderer never runs there.
+        self.cpuControlled = cpu_controlled_for_prefs(
+            self.ClientPrefs.data.botplay,
+            self.ClientPrefs.data.ffmpegMode,
+            self.onlineMultiplayer,
+        );
         self.showCombo = self.ClientPrefs.data.showCombo;
         self.showComboNum = self.ClientPrefs.data.showComboNum;
         self.showRating = self.ClientPrefs.data.showRating;
@@ -9826,6 +9834,13 @@ fn psych_note_strum_side(must_press: bool, opponent_play: bool) -> usize {
     }
 }
 
+/// JS Engine forces botplay during Classic Rendering Mode so the capture
+/// never depends on live input. Online matches stay excluded because the
+/// classic renderer does not run there.
+fn cpu_controlled_for_prefs(botplay: bool, ffmpeg_mode: bool, online_multiplayer: bool) -> bool {
+    botplay || (ffmpeg_mode && !online_multiplayer)
+}
+
 fn psych_botplay_note_ready(
     must_press: bool,
     was_good_hit: bool,
@@ -10161,14 +10176,15 @@ fn formatTime(seconds: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        active_note_start, automatic_strum_side, bf_icon_style_name, equipped_skin_character_name,
-        formatMoney, health_bar_texture_for_style, is_hidden_opponent_effect, lua_font_asset_path,
-        ms_popup_color, note_time_prefix_len, online_is_local_note, online_note_strum_side,
-        opponent_side_alpha, parse_event_bool, parse_event_number, parse_screen_shake_pair,
-        parse_strum_tween_target, psych_botplay_note_ready, psych_health_after_hit,
-        psych_health_after_miss, psych_health_after_opponent_drain,
-        psych_health_icon_beat_rotation, psych_health_icon_frames, psych_note_strum_side,
-        psych_scroll_speed, psych_step_at_position, ratingNameForPercent, rendered_notes_hud_text,
+        active_note_start, automatic_strum_side, bf_icon_style_name, cpu_controlled_for_prefs,
+        equipped_skin_character_name, formatMoney, health_bar_texture_for_style,
+        is_hidden_opponent_effect, lua_font_asset_path, ms_popup_color, note_time_prefix_len,
+        online_is_local_note, online_note_strum_side, opponent_side_alpha, parse_event_bool,
+        parse_event_number, parse_screen_shake_pair, parse_strum_tween_target,
+        psych_botplay_note_ready, psych_health_after_hit, psych_health_after_miss,
+        psych_health_after_opponent_drain, psych_health_icon_beat_rotation,
+        psych_health_icon_frames, psych_note_strum_side, psych_scroll_speed,
+        psych_step_at_position, ratingNameForPercent, rendered_notes_hud_text,
         resolve_lua_tween_target, score_hud_text, set_bar_background_script_property,
         set_bar_script_property, smooth_health_step, time_bar_shows_bar, time_bar_shows_song_name,
         time_bar_shows_text, time_bar_text, translate_psych_shader_source, trim_receptor_effects,
@@ -10689,6 +10705,14 @@ mod tests {
         let mut unlimited = vec![(0usize, 0usize, 1u8), (0, 0, 2), (0, 0, 3)];
         trim_receptor_effects(&mut unlimited, 0, |effect| effect.0 == 0 && effect.1 == 0);
         assert_eq!(unlimited.len(), 3);
+    }
+
+    #[test]
+    fn classic_render_forces_botplay_but_not_online() {
+        assert!(cpu_controlled_for_prefs(false, true, false));
+        assert!(cpu_controlled_for_prefs(true, false, false));
+        assert!(!cpu_controlled_for_prefs(false, false, false));
+        assert!(!cpu_controlled_for_prefs(false, true, true));
     }
 
     #[test]

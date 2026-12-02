@@ -54,6 +54,22 @@ El artefacto descargable contiene el EXE, el runtime Online y las dependencias n
 
 Los tags con formato v* publican además el ZIP en la sección Releases del repositorio.
 
+## Línea de comandos
+
+El EXE acepta argumentos para iniciar una canción sin pasar por el título ni por Freeplay. Es útil para capturas automáticas y para probar charts concretos:
+
+~~~bat
+"Rust Engine FNF.exe" --song 2hot --difficulty normal --render --fps 60 --exit-after-render
+~~~
+
+- `--song <cancion>`: nombre o clave de Freeplay (por ejemplo `2hot` o `Lit Up`).
+- `--difficulty <nombre>`: `Easy`, `Normal` o `Hard`; por defecto usa `Normal`.
+- `--render`: activa Classic Rendering Mode solo durante esa ejecución.
+- `--fps <1-1000>`, `--quality <1-100>` y `--lossless`: ajustan la captura clásica sin guardar los cambios en `save/client_prefs.json`.
+- `--exit-after-render`: cierra el juego cuando termina la captura.
+
+Durante una captura clásica el juego activa botplay automáticamente, igual que JS Engine, para que el render no dependa de entradas del usuario ni de la preferencia Botplay. Las capturas se guardan en `assets/gameRenders/<cancion>/` con sufijos `-2`, `-3`… si la carpeta ya existe. Usa `--help` para ver la lista completa.
+
 ## Modo Online
 
 El código del puente y sus pruebas están en online-runtime/. Desde esa carpeta ejecuta npm ci --omit=dev. Instala Node.js y Cloudflare Tunnel, y configura tu propio túnel copiando cloudflared.example.yml a cloudflared.yml.
