@@ -12,11 +12,15 @@ use macroquad::audio::{
     PlaySoundParams, Sound, load_sound_from_bytes, play_sound, set_sound_volume, stop_sound,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use macroquad::audio::{SoundPlayback, pause_sound, play_sounds_synced, resume_sound};
+use macroquad::audio::{
+    SoundPlayback, pause_sound, play_sound_with_handle, play_sounds_synced, resume_sound,
+};
 use macroquad::prelude::*;
 
 use crate::backend::lua_events::LuaEventApi;
-use crate::backend::lua_gameplay::{LuaGameplayApi, LuaGameplayCommand};
+use crate::backend::lua_gameplay::{
+    LuaGameplayApi, LuaGameplayCommand, LuaSoundState, psych_sound_tag,
+};
 use crate::backend::lua_input::LuaInputApi;
 use crate::backend::lua_property_bridge::{LuaPropertyBridge, LuaPropertyGroup, LuaPropertyWrite};
 use crate::backend::lua_rust::{LuaRustApi, LuaRustCommand};
@@ -81,6 +85,66 @@ struct LuaMusicFade {
     duration: f32,
     start_volume: f32,
     target_volume: f32,
+}
+
+struct LuaPendingSound {
+    sound: String,
+    volume: f32,
+    tag: Option<String>,
+    looped: bool,
+    fade: Option<LuaMusicFade>,
+    paused: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct LuaTaggedSound {
+    #[allow(dead_code)]
+    sound: Sound,
+    playback: SoundPlayback,
+    original_tag: String,
+    volume: f32,
+    pitch: f32,
+    looped: bool,
+    paused: bool,
+    fade: Option<LuaMusicFade>,
+}
+
+/// Resolves a Psych logical audio/image path and strips the optional
+/// `assets/<folder>/` prefix used by script authors.
+fn lua_audio_asset_name(raw: &str, folder: &str) -> Option<String> {
+    let normalized = raw.trim().replace('\\', "/");
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.contains(':')
+        || normalized
+            .split('/')
+            .any(|part| part == ".." || part == ".")
+    {
+        return None;
+    }
+    let mut asset = normalized
+        .strip_prefix("assets/")
+        .unwrap_or(&normalized)
+        .trim_start_matches('/');
+    let folder_prefix = format!("{folder}/");
+    if let Some(rest) = asset.strip_prefix(&folder_prefix) {
+        asset = rest;
+    }
+    let asset = asset.trim_start_matches('/');
+    if asset.is_empty() {
+        None
+    } else {
+        Some(asset.to_string())
+    }
+}
+
+fn argb_color(value: u32) -> Color {
+    Color::from_rgba(
+        ((value >> 16) & 0xff) as u8,
+        ((value >> 8) & 0xff) as u8,
+        (value & 0xff) as u8,
+        ((value >> 24) & 0xff) as u8,
+    )
 }
 
 fn difficulty_name_from_chart_path(chart_path: &Path, song_name: &str) -> String {
@@ -1409,12 +1473,22 @@ pub struct PlayState {
     luaGameOverCallbackHandled: bool,
     luaGameOverCallbackStopped: bool,
     scriptVideoApi: LuaVideoApi,
-    pendingLuaSounds: Vec<(String, f32)>,
+    pendingLuaSounds: Vec<LuaPendingSound>,
     pendingLuaMusic: Vec<(String, f32, bool)>,
+    pendingLuaPrecacheSounds: Vec<String>,
+    pendingLuaPrecacheMusic: Vec<String>,
+    pendingLuaPrecacheImages: Vec<String>,
     luaMusic: Option<Sound>,
     luaMusicVolume: f32,
+    luaMusicPitch: f32,
     luaMusicFade: Option<LuaMusicFade>,
+    luaSongVolume: f32,
     luaSoundCache: HashMap<String, Sound>,
+    luaMusicCache: HashMap<String, Sound>,
+    #[cfg(not(target_arch = "wasm32"))]
+    luaMusicPlayback: Option<SoundPlayback>,
+    #[cfg(not(target_arch = "wasm32"))]
+    luaTaggedSounds: HashMap<String, LuaTaggedSound>,
     scriptInputApi: LuaInputApi,
     pendingLuaEvents: Vec<ChartEvent>,
     scriptLastStep: i64,
@@ -1853,10 +1927,20 @@ impl PlayState {
             scriptVideoApi: LuaVideoApi::default(),
             pendingLuaSounds: Vec::new(),
             pendingLuaMusic: Vec::new(),
+            pendingLuaPrecacheSounds: Vec::new(),
+            pendingLuaPrecacheMusic: Vec::new(),
+            pendingLuaPrecacheImages: Vec::new(),
             luaMusic: None,
             luaMusicVolume: 1.0,
+            luaMusicPitch: 1.0,
             luaMusicFade: None,
+            luaSongVolume: 1.0,
             luaSoundCache: HashMap::new(),
+            luaMusicCache: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            luaMusicPlayback: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            luaTaggedSounds: HashMap::new(),
             scriptInputApi: LuaInputApi::default(),
             pendingLuaEvents: Vec::new(),
             scriptLastStep: -1,
@@ -4333,26 +4417,89 @@ impl PlayState {
             .is_some_and(|substate| substate.pause_game)
     }
 
-    fn advance_lua_music_fade(&mut self, elapsed: f32) {
-        let Some(mut fade) = self.luaMusicFade else {
-            return;
-        };
-        fade.elapsed = (fade.elapsed + elapsed.max(0.0)).min(fade.duration);
-        let progress = (fade.elapsed / fade.duration.max(0.001)).clamp(0.0, 1.0);
-        self.luaMusicVolume =
-            fade.start_volume + (fade.target_volume - fade.start_volume) * progress;
-        if let Some(music) = self.luaMusic.as_ref() {
-            set_sound_volume(music, self.luaMusicVolume);
+    fn advance_lua_sound_fades(&mut self, elapsed: f32) {
+        if let Some(mut fade) = self.luaMusicFade {
+            fade.elapsed = (fade.elapsed + elapsed.max(0.0)).min(fade.duration);
+            let progress = (fade.elapsed / fade.duration.max(0.001)).clamp(0.0, 1.0);
+            let volume = fade.start_volume + (fade.target_volume - fade.start_volume) * progress;
+            if self.luaMusic.is_some() {
+                self.luaMusicVolume = volume;
+                if let Some(music) = self.luaMusic.as_ref() {
+                    set_sound_volume(music, volume);
+                }
+            } else {
+                self.luaSongVolume = volume;
+                self.apply_song_audio_volume();
+            }
+            if progress >= 1.0 {
+                self.luaMusicFade = None;
+            } else {
+                self.luaMusicFade = Some(fade);
+            }
         }
-        if progress >= 1.0 {
-            self.luaMusicFade = None;
-        } else {
-            self.luaMusicFade = Some(fade);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        for sound in self.luaTaggedSounds.values_mut() {
+            let Some(mut fade) = sound.fade else {
+                continue;
+            };
+            fade.elapsed = (fade.elapsed + elapsed.max(0.0)).min(fade.duration);
+            let progress = (fade.elapsed / fade.duration.max(0.001)).clamp(0.0, 1.0);
+            sound.volume = fade.start_volume + (fade.target_volume - fade.start_volume) * progress;
+            sound.playback.set_volume(sound.volume);
+            if progress >= 1.0 {
+                sound.fade = None;
+            } else {
+                sound.fade = Some(fade);
+            }
         }
     }
 
+    fn sync_lua_sound_states(&mut self) {
+        let volume = self.current_lua_music_volume();
+        let mut time_ms = self.songPosition.max(0.0);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(playback) = self.luaMusicPlayback.as_ref() {
+                time_ms = (playback.position_seconds() * 1000.0) as f32;
+            } else if let Some(clock) = self.audioPlaybacks.first() {
+                time_ms = (clock.position_seconds() * 1000.0) as f32;
+            }
+
+            let mut finished = Vec::new();
+            for (tag, sound) in &self.luaTaggedSounds {
+                let position_ms = (sound.playback.position_seconds() * 1000.0) as f32;
+                self.scriptGameplayApi
+                    .set_tagged_sound_time(tag, position_ms);
+                self.scriptGameplayApi
+                    .set_tagged_sound_volume(tag, sound.volume);
+                self.scriptGameplayApi
+                    .set_tagged_sound_pitch(tag, sound.pitch);
+                let duration_ms = (sound.playback.duration_seconds() * 1000.0) as f32;
+                if !sound.looped && duration_ms > 0.0 && position_ms >= duration_ms - 0.5 {
+                    finished.push((tag.clone(), sound.original_tag.clone()));
+                }
+            }
+            for (tag, original_tag) in finished {
+                self.luaTaggedSounds.remove(&tag);
+                self.scriptGameplayApi.remove_tagged_sound_state(&tag);
+                self.dispatch_script_callback(
+                    "onSoundFinished",
+                    &[ScriptValue::String(original_tag)],
+                );
+            }
+        }
+
+        self.scriptGameplayApi.set_music_state(LuaSoundState {
+            volume,
+            time_ms,
+            pitch: self.luaMusicPitch,
+        });
+    }
+
     pub async fn update_lua_custom_substate(&mut self, elapsed: f32) {
-        self.advance_lua_music_fade(elapsed);
+        self.advance_lua_sound_fades(elapsed);
         if let Some(name) = self
             .luaCustomSubstate
             .as_ref()
@@ -4444,6 +4591,22 @@ impl PlayState {
                         character.dance();
                     }
                 }
+                LuaGameplayCommand::AddOffset {
+                    object,
+                    animation,
+                    x,
+                    y,
+                } => {
+                    let character = match object.trim().to_ascii_lowercase().as_str() {
+                        "dad" | "opponent" => self.opponentCharacter.as_mut(),
+                        "gf" | "girlfriend" => self.girlfriendCharacter.as_mut(),
+                        "bf" | "boyfriend" | "player" => self.boyfriendCharacter.as_mut(),
+                        _ => None,
+                    };
+                    if let Some(character) = character {
+                        character.add_offset(&animation, x, y);
+                    }
+                }
                 LuaGameplayCommand::CameraSetTarget { target } => {
                     self.camera.move_to_named_target(&target);
                 }
@@ -4473,9 +4636,21 @@ impl PlayState {
                     self.camera
                         .fade_named_camera(&camera, &color, duration, forced, fade_out);
                 }
-                LuaGameplayCommand::PlaySound { sound, volume } => {
+                LuaGameplayCommand::PlaySound {
+                    sound,
+                    volume,
+                    tag,
+                    looped,
+                } => {
                     if self.pendingLuaSounds.len() < 128 {
-                        self.pendingLuaSounds.push((sound, volume));
+                        self.pendingLuaSounds.push(LuaPendingSound {
+                            sound,
+                            volume,
+                            tag,
+                            looped,
+                            fade: None,
+                            paused: false,
+                        });
                     }
                 }
                 LuaGameplayCommand::PlayMusic {
@@ -4487,115 +4662,479 @@ impl PlayState {
                         self.pendingLuaMusic.push((sound, volume, looped));
                     }
                 }
-                LuaGameplayCommand::FadeMusic {
+                LuaGameplayCommand::StopSound { tag } => {
+                    if tag.is_empty() {
+                        self.stop_lua_music();
+                        self.stop_song_playbacks();
+                    } else {
+                        self.pendingLuaSounds.retain(|request| {
+                            request
+                                .tag
+                                .as_deref()
+                                .map(|original| psych_sound_tag(original) != tag)
+                                .unwrap_or(true)
+                        });
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(sound) = self.luaTaggedSounds.remove(&tag) {
+                            sound.playback.stop();
+                        }
+                    }
+                    self.scriptGameplayApi.remove_tagged_sound_state(&tag);
+                }
+                LuaGameplayCommand::PauseSound { tag } => {
+                    if tag.is_empty() {
+                        self.pauseSongAudio();
+                    } else {
+                        self.set_pending_lua_sound_paused(&tag, true);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(sound) = self.luaTaggedSounds.get_mut(&tag) {
+                            if !sound.paused {
+                                sound.playback.pause();
+                                sound.paused = true;
+                            }
+                        }
+                    }
+                }
+                LuaGameplayCommand::ResumeSound { tag } => {
+                    if tag.is_empty() {
+                        self.resumeSongAudio();
+                    } else {
+                        self.set_pending_lua_sound_paused(&tag, false);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(sound) = self.luaTaggedSounds.get_mut(&tag) {
+                            if sound.paused {
+                                sound.playback.resume();
+                                sound.paused = false;
+                            }
+                        }
+                    }
+                }
+                LuaGameplayCommand::SoundFadeIn {
+                    tag,
+                    duration,
+                    from_volume,
+                    to_volume,
+                } => {
+                    let from_volume = from_volume.clamp(0.0, 1.0);
+                    if tag.is_empty() {
+                        self.apply_lua_music_volume(from_volume);
+                        if duration <= f32::EPSILON {
+                            self.apply_lua_music_volume(to_volume);
+                            self.luaMusicFade = None;
+                        } else {
+                            self.luaMusicFade = Some(LuaMusicFade {
+                                elapsed: 0.0,
+                                duration: duration.max(0.001),
+                                start_volume: from_volume,
+                                target_volume: to_volume.clamp(0.0, 1.0),
+                            });
+                        }
+                    } else {
+                        let target_volume = to_volume.clamp(0.0, 1.0);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(sound) = self.luaTaggedSounds.get_mut(&tag) {
+                            sound.volume = from_volume;
+                            sound.playback.set_volume(from_volume);
+                            if duration <= f32::EPSILON {
+                                sound.volume = target_volume;
+                                sound.playback.set_volume(target_volume);
+                                sound.fade = None;
+                            } else {
+                                sound.fade = Some(LuaMusicFade {
+                                    elapsed: 0.0,
+                                    duration: duration.max(0.001),
+                                    start_volume: from_volume,
+                                    target_volume,
+                                });
+                            }
+                        }
+                        if duration <= f32::EPSILON {
+                            self.scriptGameplayApi
+                                .set_tagged_sound_volume(&tag, target_volume);
+                            self.set_pending_lua_sound_fade(&tag, None);
+                        } else {
+                            self.scriptGameplayApi
+                                .set_tagged_sound_volume(&tag, from_volume);
+                            self.set_pending_lua_sound_fade(
+                                &tag,
+                                Some(LuaMusicFade {
+                                    elapsed: 0.0,
+                                    duration: duration.max(0.001),
+                                    start_volume: from_volume,
+                                    target_volume,
+                                }),
+                            );
+                        }
+                    }
+                }
+                LuaGameplayCommand::SoundFadeOut {
+                    tag,
                     duration,
                     to_volume,
                 } => {
-                    if duration <= f32::EPSILON {
-                        self.luaMusicVolume = to_volume.clamp(0.0, 1.0);
-                        if let Some(music) = self.luaMusic.as_ref() {
-                            set_sound_volume(music, self.luaMusicVolume);
+                    if tag.is_empty() {
+                        let start_volume = self.current_lua_music_volume();
+                        if duration <= f32::EPSILON {
+                            self.apply_lua_music_volume(to_volume);
+                            self.luaMusicFade = None;
+                        } else {
+                            self.luaMusicFade = Some(LuaMusicFade {
+                                elapsed: 0.0,
+                                duration: duration.max(0.001),
+                                start_volume,
+                                target_volume: to_volume.clamp(0.0, 1.0),
+                            });
                         }
+                    } else {
+                        let target_volume = to_volume.clamp(0.0, 1.0);
+                        let start_volume = self
+                            .scriptGameplayApi
+                            .tagged_sound_state(&tag)
+                            .map(|state| state.volume)
+                            .unwrap_or(1.0);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(sound) = self.luaTaggedSounds.get_mut(&tag) {
+                            if duration <= f32::EPSILON {
+                                sound.volume = target_volume;
+                                sound.playback.set_volume(target_volume);
+                                sound.fade = None;
+                            } else {
+                                sound.fade = Some(LuaMusicFade {
+                                    elapsed: 0.0,
+                                    duration: duration.max(0.001),
+                                    start_volume: sound.volume,
+                                    target_volume,
+                                });
+                            }
+                        }
+                        if duration <= f32::EPSILON {
+                            self.scriptGameplayApi
+                                .set_tagged_sound_volume(&tag, target_volume);
+                            self.set_pending_lua_sound_fade(&tag, None);
+                        } else {
+                            self.set_pending_lua_sound_fade(
+                                &tag,
+                                Some(LuaMusicFade {
+                                    elapsed: 0.0,
+                                    duration: duration.max(0.001),
+                                    start_volume,
+                                    target_volume,
+                                }),
+                            );
+                        }
+                    }
+                }
+                LuaGameplayCommand::SoundFadeCancel { tag } => {
+                    if tag.is_empty() {
                         self.luaMusicFade = None;
                     } else {
-                        self.luaMusicFade = Some(LuaMusicFade {
-                            elapsed: 0.0,
-                            duration: duration.max(0.001),
-                            start_volume: self.luaMusicVolume.clamp(0.0, 1.0),
-                            target_volume: to_volume.clamp(0.0, 1.0),
-                        });
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(sound) = self.luaTaggedSounds.get_mut(&tag) {
+                            sound.fade = None;
+                        }
+                        self.set_pending_lua_sound_fade(&tag, None);
+                    }
+                }
+                LuaGameplayCommand::SetSoundVolume { tag, volume } => {
+                    let volume = volume.clamp(0.0, 1.0);
+                    if tag.is_empty() {
+                        self.apply_lua_music_volume(volume);
+                    } else {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(sound) = self.luaTaggedSounds.get_mut(&tag) {
+                            sound.volume = volume;
+                            sound.playback.set_volume(volume);
+                        }
+                        self.scriptGameplayApi.set_tagged_sound_volume(&tag, volume);
+                    }
+                }
+                LuaGameplayCommand::SetSoundTime { tag, time_ms } => {
+                    if tag.is_empty() {
+                        self.seek_lua_music(time_ms);
+                    } else {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(sound) = self.luaTaggedSounds.get(&tag) {
+                            sound
+                                .playback
+                                .set_position_seconds((time_ms.max(0.0) / 1000.0) as f64);
+                        }
+                        self.scriptGameplayApi.set_tagged_sound_time(&tag, time_ms);
+                    }
+                }
+                LuaGameplayCommand::SetSoundPitch {
+                    tag,
+                    pitch,
+                    do_pause: _,
+                } => {
+                    let pitch = pitch.clamp(0.25, 4.0);
+                    if tag.is_empty() {
+                        self.apply_lua_music_pitch(pitch);
+                    } else {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(sound) = self.luaTaggedSounds.get_mut(&tag) {
+                            sound.pitch = pitch;
+                            sound.playback.set_rate(pitch);
+                        }
+                        self.scriptGameplayApi.set_tagged_sound_pitch(&tag, pitch);
+                    }
+                }
+                LuaGameplayCommand::SetHealthBarColors { left, right } => {
+                    if let Some(color) = left {
+                        self.healthBar.leftBar = argb_color(color);
+                    }
+                    if let Some(color) = right {
+                        self.healthBar.rightBar = argb_color(color);
+                    }
+                }
+                LuaGameplayCommand::SetTimeBarColors { left, right } => {
+                    if let Some(color) = left {
+                        self.timeBar.leftBar = argb_color(color);
+                    }
+                    if let Some(color) = right {
+                        self.timeBar.rightBar = argb_color(color);
+                    }
+                }
+                LuaGameplayCommand::StartCountdown => {
+                    if self.songLoaded && !self.songStarted && !self.countdownActive {
+                        self.countdownActive = true;
+                        self.countdownDelayElapsed = 0.0;
+                        self.countdownElapsed = 0.0;
+                        self.countdownLastStep = -1;
+                        self.songPosition =
+                            countdown_start_position_ms(self.crochet, self.playbackRate);
+                        self.paused = false;
+                    }
+                }
+                LuaGameplayCommand::EndSong => {
+                    if self.songLength > 0.0 {
+                        self.songPosition = self.songLength;
+                        self.songStarted = false;
+                        self.countdownActive = false;
+                        self.paused = false;
+                    }
+                }
+                LuaGameplayCommand::PrecacheSound { sound } => {
+                    if self.pendingLuaPrecacheSounds.len() < 32 {
+                        self.pendingLuaPrecacheSounds.push(sound);
+                    }
+                }
+                LuaGameplayCommand::PrecacheMusic { music } => {
+                    if self.pendingLuaPrecacheMusic.len() < 32 {
+                        self.pendingLuaPrecacheMusic.push(music);
+                    }
+                }
+                LuaGameplayCommand::PrecacheImage { image } => {
+                    if self.pendingLuaPrecacheImages.len() < 32 {
+                        self.pendingLuaPrecacheImages.push(image);
                     }
                 }
             }
         }
     }
 
+    fn set_pending_lua_sound_fade(&mut self, tag: &str, fade: Option<LuaMusicFade>) {
+        for request in self.pendingLuaSounds.iter_mut().rev() {
+            if request
+                .tag
+                .as_deref()
+                .map(|original| psych_sound_tag(original) == tag)
+                .unwrap_or(false)
+            {
+                request.fade = fade;
+                break;
+            }
+        }
+    }
+
+    fn set_pending_lua_sound_paused(&mut self, tag: &str, paused: bool) {
+        for request in self.pendingLuaSounds.iter_mut().rev() {
+            if request
+                .tag
+                .as_deref()
+                .map(|original| psych_sound_tag(original) == tag)
+                .unwrap_or(false)
+            {
+                request.paused = paused;
+                break;
+            }
+        }
+    }
+
+    fn current_lua_music_volume(&self) -> f32 {
+        if self.luaMusic.is_some() {
+            self.luaMusicVolume
+        } else {
+            self.luaSongVolume
+        }
+    }
+
+    fn apply_lua_music_volume(&mut self, volume: f32) {
+        let volume = volume.clamp(0.0, 1.0);
+        if self.luaMusic.is_some() {
+            self.luaMusicVolume = volume;
+            if let Some(music) = self.luaMusic.as_ref() {
+                set_sound_volume(music, volume);
+            }
+        } else {
+            self.luaSongVolume = volume;
+            self.apply_song_audio_volume();
+        }
+    }
+
+    fn apply_lua_music_pitch(&mut self, pitch: f32) {
+        self.luaMusicPitch = pitch.clamp(0.25, 4.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(playback) = self.luaMusicPlayback.as_ref() {
+                playback.set_rate(self.luaMusicPitch);
+            }
+            for playback in &self.audioPlaybacks {
+                playback.set_rate(self.luaMusicPitch);
+            }
+        }
+    }
+
+    fn seek_lua_music(&mut self, time_ms: f32) {
+        let seconds = (time_ms.max(0.0) / 1000.0) as f64;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(playback) = self.luaMusicPlayback.as_ref() {
+                playback.set_position_seconds(seconds);
+            } else {
+                for playback in &self.audioPlaybacks {
+                    playback.set_position_seconds(seconds);
+                }
+            }
+        }
+        self.songPosition = time_ms.max(0.0);
+    }
+
+    fn stop_lua_music(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(playback) = self.luaMusicPlayback.take() {
+                playback.stop();
+            }
+        }
+        if let Some(music) = self.luaMusic.take() {
+            stop_sound(&music);
+        }
+        self.luaMusicFade = None;
+    }
+
+    fn stop_song_playbacks(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for playback in self.audioPlaybacks.drain(..) {
+                playback.stop();
+            }
+        }
+        for sound in [
+            self.instrumental.as_ref(),
+            self.vocals.as_ref(),
+            self.opponentVocals.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            stop_sound(sound);
+        }
+    }
+
+    fn clear_lua_tagged_sounds(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for (_, sound) in self.luaTaggedSounds.drain() {
+                sound.playback.stop();
+            }
+        }
+        self.pendingLuaSounds.clear();
+        self.pendingLuaPrecacheSounds.clear();
+        self.pendingLuaPrecacheMusic.clear();
+        self.pendingLuaPrecacheImages.clear();
+    }
+
     async fn process_pending_lua_sounds(&mut self) {
         let music_requests = std::mem::take(&mut self.pendingLuaMusic);
         for (music_name, volume, looped) in music_requests {
-            let music_name = music_name.trim().replace('\\', "/");
-            if music_name.is_empty()
-                || music_name.starts_with('/')
-                || music_name.contains(':')
-                || music_name
-                    .split('/')
-                    .any(|part| part == ".." || part == ".")
-            {
+            let Some(asset_name) = lua_audio_asset_name(&music_name, "music") else {
                 continue;
-            }
-            let asset_name = music_name
-                .strip_prefix("assets/")
-                .unwrap_or(&music_name)
-                .strip_prefix("music/")
-                .unwrap_or_else(|| music_name.strip_prefix("assets/").unwrap_or(&music_name))
-                .trim_start_matches('/');
-            if asset_name.is_empty() {
-                continue;
-            }
-
-            if let Some(previous) = self.luaMusic.take() {
-                stop_sound(&previous);
-            }
-            let has_extension = Path::new(asset_name).extension().is_some();
-            let candidates = if has_extension {
-                vec![format!("assets/music/{asset_name}")]
-            } else {
-                vec![
-                    format!("assets/music/{asset_name}.ogg"),
-                    format!("assets/music/{asset_name}.mp3"),
-                    format!("assets/music/{asset_name}.wav"),
-                ]
             };
-            let mut loaded = None;
-            for path in candidates {
-                if let Ok(sound) = crate::backend::mod_support::load_sound(&path).await {
-                    loaded = Some(sound);
-                    break;
+            let cache_key = asset_name.to_ascii_lowercase();
+            if !self.luaMusicCache.contains_key(&cache_key) {
+                let has_extension = Path::new(&asset_name).extension().is_some();
+                let candidates = if has_extension {
+                    vec![format!("assets/music/{asset_name}")]
+                } else {
+                    vec![
+                        format!("assets/music/{asset_name}.ogg"),
+                        format!("assets/music/{asset_name}.mp3"),
+                        format!("assets/music/{asset_name}.wav"),
+                    ]
+                };
+                let mut loaded = None;
+                for path in candidates {
+                    if let Ok(sound) = crate::backend::mod_support::load_sound(&path).await {
+                        loaded = Some(sound);
+                        break;
+                    }
+                }
+                if let Some(sound) = loaded {
+                    self.luaMusicCache.insert(cache_key.clone(), sound);
                 }
             }
-            if let Some(music) = loaded {
-                self.luaMusicVolume = volume.clamp(0.0, 1.0);
-                self.luaMusicFade = None;
-                play_sound(
+
+            let Some(music) = self.luaMusicCache.get(&cache_key).cloned() else {
+                self.scriptGameplayApi.remove_tagged_sound_state("");
+                eprintln!("Lua playMusic could not load music asset: {asset_name}");
+                continue;
+            };
+
+            self.stop_lua_music();
+            self.luaMusicVolume = volume.clamp(0.0, 1.0);
+            self.luaMusicPitch = 1.0;
+            self.luaMusicFade = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let playback = play_sound_with_handle(
                     &music,
                     PlaySoundParams {
                         looped,
                         volume: self.luaMusicVolume,
                     },
                 );
-                self.luaMusic = Some(music);
-            } else {
-                eprintln!("Lua playMusic could not load music asset: {asset_name}");
+                playback.set_rate(self.luaMusicPitch);
+                self.luaMusicPlayback = Some(playback);
             }
+            #[cfg(target_arch = "wasm32")]
+            play_sound(
+                &music,
+                PlaySoundParams {
+                    looped,
+                    volume: self.luaMusicVolume,
+                },
+            );
+            self.luaMusic = Some(music);
+            self.scriptGameplayApi.set_music_state(LuaSoundState {
+                volume: self.luaMusicVolume,
+                time_ms: 0.0,
+                pitch: self.luaMusicPitch,
+            });
         }
 
         let requests = std::mem::take(&mut self.pendingLuaSounds);
-        for (sound_name, volume) in requests {
-            let sound_name = sound_name.trim().replace('\\', "/");
-            if sound_name.is_empty()
-                || sound_name.starts_with('/')
-                || sound_name.contains(':')
-                || sound_name
-                    .split('/')
-                    .any(|part| part == ".." || part == ".")
-            {
+        for request in requests {
+            let Some(asset_name) = lua_audio_asset_name(&request.sound, "sounds") else {
+                if let Some(tag) = request.tag.as_deref() {
+                    self.scriptGameplayApi
+                        .remove_tagged_sound_state(&psych_sound_tag(tag));
+                }
                 continue;
-            }
-
-            let asset_name = sound_name
-                .strip_prefix("assets/")
-                .unwrap_or(&sound_name)
-                .strip_prefix("sounds/")
-                .unwrap_or_else(|| sound_name.strip_prefix("assets/").unwrap_or(&sound_name));
-
-            let asset_name = asset_name.trim_start_matches('/');
-            if asset_name.is_empty() {
-                continue;
-            }
+            };
 
             let cache_key = asset_name.to_ascii_lowercase();
             if !self.luaSoundCache.contains_key(&cache_key) {
-                let has_extension = Path::new(asset_name).extension().is_some();
+                let has_extension = Path::new(&asset_name).extension().is_some();
                 let candidates = if has_extension {
                     vec![format!("assets/sounds/{asset_name}")]
                 } else {
@@ -4618,14 +5157,160 @@ impl PlayState {
                 }
             }
 
-            if let Some(sound) = self.luaSoundCache.get(&cache_key) {
-                play_sound(
-                    sound,
-                    PlaySoundParams {
-                        looped: false,
-                        volume: volume.clamp(0.0, 1.0),
-                    },
-                );
+            let Some(sound) = self.luaSoundCache.get(&cache_key).cloned() else {
+                if let Some(tag) = request.tag.as_deref() {
+                    self.scriptGameplayApi
+                        .remove_tagged_sound_state(&psych_sound_tag(tag));
+                }
+                continue;
+            };
+
+            match request.tag {
+                Some(original_tag) => {
+                    let tag = psych_sound_tag(&original_tag);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        if let Some(previous) = self.luaTaggedSounds.remove(&tag) {
+                            previous.playback.stop();
+                        }
+                        let state = self.scriptGameplayApi.tagged_sound_state(&tag).unwrap_or(
+                            LuaSoundState {
+                                volume: request.volume.clamp(0.0, 1.0),
+                                time_ms: 0.0,
+                                pitch: 1.0,
+                            },
+                        );
+                        let playback = play_sound_with_handle(
+                            &sound,
+                            PlaySoundParams {
+                                looped: request.looped,
+                                volume: state.volume,
+                            },
+                        );
+                        playback.set_rate(state.pitch);
+                        if state.time_ms > 0.0 {
+                            playback.set_position_seconds((state.time_ms / 1000.0) as f64);
+                        }
+                        if request.paused {
+                            playback.pause();
+                        }
+                        self.luaTaggedSounds.insert(
+                            tag.clone(),
+                            LuaTaggedSound {
+                                sound,
+                                playback,
+                                original_tag,
+                                volume: state.volume,
+                                pitch: state.pitch,
+                                looped: request.looped,
+                                paused: request.paused,
+                                fade: request.fade,
+                            },
+                        );
+                        self.scriptGameplayApi
+                            .set_tagged_sound_volume(&tag, state.volume);
+                        self.scriptGameplayApi
+                            .set_tagged_sound_pitch(&tag, state.pitch);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = original_tag;
+                        play_sound(
+                            &sound,
+                            PlaySoundParams {
+                                looped: request.looped,
+                                volume: request.volume.clamp(0.0, 1.0),
+                            },
+                        );
+                    }
+                }
+                None => {
+                    play_sound(
+                        &sound,
+                        PlaySoundParams {
+                            looped: false,
+                            volume: request.volume.clamp(0.0, 1.0),
+                        },
+                    );
+                }
+            }
+        }
+
+        let precache_sounds = std::mem::take(&mut self.pendingLuaPrecacheSounds);
+        for sound_name in precache_sounds {
+            let Some(asset_name) = lua_audio_asset_name(&sound_name, "sounds") else {
+                continue;
+            };
+            let cache_key = asset_name.to_ascii_lowercase();
+            if self.luaSoundCache.contains_key(&cache_key) {
+                continue;
+            }
+            let has_extension = Path::new(&asset_name).extension().is_some();
+            let candidates = if has_extension {
+                vec![format!("assets/sounds/{asset_name}")]
+            } else {
+                vec![
+                    format!("assets/sounds/{asset_name}.ogg"),
+                    format!("assets/sounds/{asset_name}.mp3"),
+                    format!("assets/sounds/{asset_name}.wav"),
+                ]
+            };
+            for path in candidates {
+                if let Ok(sound) = crate::backend::mod_support::load_sound(&path).await {
+                    self.luaSoundCache.insert(cache_key, sound);
+                    break;
+                }
+            }
+        }
+
+        let precache_music = std::mem::take(&mut self.pendingLuaPrecacheMusic);
+        for music_name in precache_music {
+            let Some(asset_name) = lua_audio_asset_name(&music_name, "music") else {
+                continue;
+            };
+            let cache_key = asset_name.to_ascii_lowercase();
+            if self.luaMusicCache.contains_key(&cache_key) {
+                continue;
+            }
+            let has_extension = Path::new(&asset_name).extension().is_some();
+            let candidates = if has_extension {
+                vec![format!("assets/music/{asset_name}")]
+            } else {
+                vec![
+                    format!("assets/music/{asset_name}.ogg"),
+                    format!("assets/music/{asset_name}.mp3"),
+                    format!("assets/music/{asset_name}.wav"),
+                ]
+            };
+            for path in candidates {
+                if let Ok(sound) = crate::backend::mod_support::load_sound(&path).await {
+                    self.luaMusicCache.insert(cache_key, sound);
+                    break;
+                }
+            }
+        }
+
+        let precache_images = std::mem::take(&mut self.pendingLuaPrecacheImages);
+        for image_name in precache_images {
+            let Some(asset_name) = lua_audio_asset_name(&image_name, "images") else {
+                continue;
+            };
+            let has_extension = Path::new(&asset_name).extension().is_some();
+            let candidates = if has_extension {
+                vec![format!("assets/images/{asset_name}")]
+            } else {
+                vec![
+                    format!("assets/images/{asset_name}.png"),
+                    format!("assets/images/{asset_name}.jpg"),
+                ]
+            };
+            for path in candidates {
+                if crate::backend::mod_support::load_texture(&path)
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
             }
         }
     }
@@ -4757,6 +5442,7 @@ impl PlayState {
         self.luaTweens.clear();
         self.scriptEventApi.clear();
         self.scriptGameplayApi.clear();
+        self.clear_lua_tagged_sounds();
         self.scriptSubstateApi.clear();
         self.luaCustomSubstate = None;
         self.luaSongAction = None;
@@ -7225,6 +7911,7 @@ impl PlayState {
             for playback in &self.audioPlaybacks {
                 playback.set_rate(self.playbackRate);
             }
+            self.apply_song_audio_volume();
         }
 
         #[cfg(target_arch = "wasm32")]
@@ -7337,6 +8024,7 @@ impl PlayState {
                 self.crochet,
                 self.playbackRate,
             );
+            self.sync_lua_sound_states();
             self.update_script_globals(-1);
             self.dispatch_script_callback(
                 "onUpdate",
@@ -7485,6 +8173,7 @@ impl PlayState {
 
         let current_script_step =
             psych_step_at_position(self.songPosition, self.songBaseBpm, &self.bpmChanges);
+        self.sync_lua_sound_states();
         self.update_script_globals(current_script_step);
         self.dispatch_script_callback("onUpdate", &[ScriptValue::Number(elapsed.max(0.0) as f64)]);
         self.process_pending_lua_events().await;
@@ -9082,6 +9771,11 @@ impl PlayState {
     }
 
     fn set_song_audio_volume(&self, volume: f32) {
+        let volume = if self.renderStepSeconds.is_some() {
+            0.0
+        } else {
+            volume.clamp(0.0, 1.0) * self.luaSongVolume
+        };
         for sound in [
             self.instrumental.as_ref(),
             self.vocals.as_ref(),
@@ -9092,6 +9786,10 @@ impl PlayState {
         {
             set_sound_volume(sound, volume);
         }
+    }
+
+    fn apply_song_audio_volume(&self) {
+        self.set_song_audio_volume(1.0);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -9129,7 +9827,20 @@ impl PlayState {
         if let Some(music) = self.luaMusic.take() {
             stop_sound(&music);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(playback) = self.luaMusicPlayback.take() {
+                playback.stop();
+            }
+            for (_, sound) in self.luaTaggedSounds.drain() {
+                sound.playback.stop();
+            }
+        }
+        self.clear_lua_tagged_sounds();
         self.luaMusicFade = None;
+        self.luaMusicVolume = 1.0;
+        self.luaMusicPitch = 1.0;
+        self.luaSongVolume = 1.0;
         self.pendingLuaMusic.clear();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -10647,15 +11358,15 @@ fn formatTime(seconds: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        active_note_start, automatic_strum_side, bf_icon_style_name, cpu_controlled_for_prefs,
-        equipped_skin_character_name, formatMoney, health_bar_texture_for_style,
-        is_hidden_opponent_effect, lua_font_asset_path, ms_popup_color, note_time_prefix_len,
-        online_is_local_note, online_note_strum_side, opponent_side_alpha, parse_event_bool,
-        parse_event_number, parse_screen_shake_pair, parse_strum_tween_target,
-        psych_botplay_note_ready, psych_health_after_hit, psych_health_after_miss,
-        psych_health_after_opponent_drain, psych_health_icon_beat_rotation,
-        psych_health_icon_frames, psych_note_strum_side, psych_scroll_speed,
-        psych_step_at_position, ratingNameForPercent, rendered_notes_hud_text,
+        active_note_start, argb_color, automatic_strum_side, bf_icon_style_name,
+        cpu_controlled_for_prefs, equipped_skin_character_name, formatMoney,
+        health_bar_texture_for_style, is_hidden_opponent_effect, lua_audio_asset_name,
+        lua_font_asset_path, ms_popup_color, note_time_prefix_len, online_is_local_note,
+        online_note_strum_side, opponent_side_alpha, parse_event_bool, parse_event_number,
+        parse_screen_shake_pair, parse_strum_tween_target, psych_botplay_note_ready,
+        psych_health_after_hit, psych_health_after_miss, psych_health_after_opponent_drain,
+        psych_health_icon_beat_rotation, psych_health_icon_frames, psych_note_strum_side,
+        psych_scroll_speed, psych_step_at_position, ratingNameForPercent, rendered_notes_hud_text,
         resolve_lua_tween_target, score_hud_text, set_bar_background_script_property,
         set_bar_script_property, smooth_health_step, time_bar_shows_bar, time_bar_shows_song_name,
         time_bar_shows_text, time_bar_text, translate_psych_shader_source, trim_receptor_effects,
@@ -11393,5 +12104,33 @@ mod tests {
             rendered_notes_hud_text(12, 3, 30, 5, 1_234, false),
             "Rendered/Skipped: 12/3/30/5"
         );
+    }
+
+    #[test]
+    fn lua_audio_paths_strip_folders_and_reject_traversal() {
+        assert_eq!(
+            lua_audio_asset_name("assets/sounds/ui/confirm.ogg", "sounds").as_deref(),
+            Some("ui/confirm.ogg")
+        );
+        assert_eq!(
+            lua_audio_asset_name("music/menu", "music").as_deref(),
+            Some("menu")
+        );
+        assert_eq!(
+            lua_audio_asset_name("menu", "music").as_deref(),
+            Some("menu")
+        );
+        assert_eq!(lua_audio_asset_name("../secret", "sounds"), None);
+        assert_eq!(lua_audio_asset_name("C:/secret", "sounds"), None);
+        assert_eq!(lua_audio_asset_name("", "sounds"), None);
+    }
+
+    #[test]
+    fn lua_argb_colors_preserve_alpha_and_channels() {
+        let color = argb_color(0x80123456);
+        assert!((color.r - 0x12 as f32 / 255.0).abs() < 0.0001);
+        assert!((color.g - 0x34 as f32 / 255.0).abs() < 0.0001);
+        assert!((color.b - 0x56 as f32 / 255.0).abs() < 0.0001);
+        assert!((color.a - 0x80 as f32 / 255.0).abs() < 0.0001);
     }
 }

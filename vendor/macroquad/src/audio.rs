@@ -156,6 +156,14 @@ pub fn play_sound(sound: &Sound, params: PlaySoundParams) {
     sound.0.0.play(&mut ctx.native_ctx, params);
 }
 
+/// Starts a one-shot or looped sound and returns a handle for per-playback
+/// control (Psych's tagged `playSound`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn play_sound_with_handle(sound: &Sound, params: PlaySoundParams) -> SoundPlayback {
+    let ctx = &mut get_context().audio_context;
+    SoundPlayback(sound.0.0.play(&mut ctx.native_ctx, params))
+}
+
 /// Handle to a synchronized audio stem. Its position follows samples consumed by the mixer.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct SoundPlayback(QuadSndPlayback);
@@ -176,6 +184,26 @@ impl SoundPlayback {
 
     pub fn set_rate(&self, rate: f32) {
         self.0.set_rate(rate);
+    }
+
+    pub fn pause(&self) {
+        let ctx = &get_context().audio_context;
+        self.0.pause(&ctx.native_ctx);
+    }
+
+    pub fn resume(&self) {
+        let ctx = &get_context().audio_context;
+        self.0.resume(&ctx.native_ctx);
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        let ctx = &get_context().audio_context;
+        self.0.set_volume(&ctx.native_ctx, volume);
+    }
+
+    pub fn stop(self) {
+        let ctx = &get_context().audio_context;
+        self.0.stop(&ctx.native_ctx);
     }
 
     /// Read a mono window from the most recently consumed source audio samples.

@@ -373,6 +373,10 @@ fn value_number(value: &Value) -> Option<f64> {
     }
 }
 
+pub(crate) fn psych_color_from_string(value: &str) -> Option<u32> {
+    color_from_name(value).or_else(|| parse_hex_color(value))
+}
+
 fn color_from_name(name: &str) -> Option<u32> {
     Some(match name.trim().to_ascii_lowercase().as_str() {
         "transparent" => 0x00000000,

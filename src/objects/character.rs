@@ -387,6 +387,16 @@ impl CharacterSprite {
         self.animations.contains_key(animation)
     }
 
+    /// Psych `Character.addOffset(name, x, y)` replaces the animation offset.
+    pub fn add_offset(&mut self, animation: &str, x: f32, y: f32) -> bool {
+        if let Some(animation) = self.animations.get_mut(animation) {
+            animation.offsets = [x, y];
+            true
+        } else {
+            false
+        }
+    }
+
     /// Mirrors Character.playAnim(name, Force, Reversed, Frame) in Psych.
     /// Normal state changes do not restart an animation already playing;
     /// note hits pass force=true so repeated directions always replay from 0.

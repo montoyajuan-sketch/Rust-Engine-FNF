@@ -15,6 +15,8 @@ enum AudioMessage {
     SetRate(u32, f32),
     Stop(u32),
     StopAll(u32),
+    Pause(u32),
+    Resume(u32),
     PauseAll(u32),
     ResumeAll(u32),
     SetVolume(u32, f32),
@@ -166,6 +168,16 @@ impl Playback {
             1.0
         };
         let _ = self.tx.send(AudioMessage::SetRate(self.play_id, rate));
+    }
+
+    /// Pause only this playback, keeping its cursor for a later resume.
+    pub fn pause(&self, ctx: &AudioContext) {
+        ctx.mixer_ctrl.send(AudioMessage::Pause(self.play_id));
+    }
+
+    /// Resume a playback previously paused with [`Playback::pause`].
+    pub fn resume(&self, ctx: &AudioContext) {
+        ctx.mixer_ctrl.send(AudioMessage::Resume(self.play_id));
     }
 
     pub fn stop(self, ctx: &AudioContext) {
@@ -407,6 +419,20 @@ impl Mixer {
                         if self.mixer_state[i].sound_id == sound_id {
                             self.mixer_state.swap_remove(i);
                         }
+                    }
+                }
+                AudioMessage::Pause(play_id) => {
+                    if let Some(sound) =
+                        self.mixer_state.iter_mut().find(|s| s.play_id == play_id)
+                    {
+                        sound.paused = true;
+                    }
+                }
+                AudioMessage::Resume(play_id) => {
+                    if let Some(sound) =
+                        self.mixer_state.iter_mut().find(|s| s.play_id == play_id)
+                    {
+                        sound.paused = false;
                     }
                 }
                 AudioMessage::PauseAll(sound_id) => {
