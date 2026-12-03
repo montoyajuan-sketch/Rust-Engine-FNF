@@ -28,6 +28,11 @@ pub struct NoteSplash {
     pub skin: String,
     pub elapsed: f32,
     pub alpha: f32,
+    /// Note Color Style tint captured when the splash was spawned.
+    pub tint: Color,
+    /// Quant palette slot for baked Quant-Based splashes; `usize::MAX` when
+    /// the splash uses the generic grayscale/silhouette atlas.
+    pub style_slot: usize,
 }
 
 impl NoteSplash {
@@ -46,7 +51,13 @@ impl NoteSplash {
             skin,
             elapsed: 0.0,
             alpha: alpha.clamp(0.0, 1.0),
+            tint: Color::new(1.0, 1.0, 1.0, 1.0),
+            style_slot: usize::MAX,
         }
+    }
+
+    pub fn set_tint(&mut self, tint: Color) {
+        self.tint = tint;
     }
 
     pub fn animation_prefix(&self) -> String {
@@ -85,6 +96,7 @@ impl NoteSplash {
         receptor_x: f32,
         receptor_y: f32,
         sideAlpha: f32,
+        tint: Color,
     ) {
         let alpha = self.alpha * sideAlpha.clamp(0.0, 1.0);
         if alpha <= 0.0 {
@@ -107,7 +119,14 @@ impl NoteSplash {
         let logical_x = sprite_x - (10.0 + offset_x);
         let logical_y = sprite_y - (10.0 + offset_y);
 
-        draw_splash_frame(texture, frames[frame_index], logical_x, logical_y, alpha);
+        draw_splash_frame(
+            texture,
+            frames[frame_index],
+            logical_x,
+            logical_y,
+            alpha,
+            tint,
+        );
     }
 }
 
@@ -117,6 +136,7 @@ fn draw_splash_frame(
     logical_x: f32,
     logical_y: f32,
     alpha: f32,
+    tint: Color,
 ) {
     let scale = 1.0;
     let x = logical_x - frame.frame_x * scale;
@@ -125,7 +145,7 @@ fn draw_splash_frame(
         texture,
         x,
         y,
-        Color::new(1.0, 1.0, 1.0, alpha),
+        Color::new(tint.r, tint.g, tint.b, tint.a * alpha),
         DrawTextureParams {
             dest_size: Some(vec2(frame.source.w * scale, frame.source.h * scale)),
             source: Some(frame.source),

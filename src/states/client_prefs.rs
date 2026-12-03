@@ -57,6 +57,12 @@ pub struct ClientPrefsData {
     pub autoPause: bool,
     pub lowQuality: bool,
     pub cacheOnGPU: bool,
+    /// JS Engine `dynamicSpawnTime`: note spawn time follows scroll speed.
+    pub dynamicSpawnTime: bool,
+    /// JS Engine `noteSpawnTime`: spawn-time multiplier when Automatic is off.
+    pub noteSpawnTime: f32,
+    /// Window resolution as `WIDTHxHEIGHT`, matching JS Engine's option.
+    pub resolution: String,
     pub framerate: i32,
     pub noteSkin: String,
     pub splashSkin: String,
@@ -70,6 +76,10 @@ pub struct ClientPrefsData {
     pub noteSplashes: bool,
     /// Psych's "Opponent Note Splashes" toggle.
     pub oppNoteSplashes: bool,
+    /// JS Engine `noteColorStyle`: Normal, Quant-Based, Char-Based, Grayscale or Rainbow.
+    pub noteColorStyle: String,
+    /// Seconds per full Rainbow cycle (`rainbowTime`).
+    pub rainbowTime: f32,
     /// Disables RGBPalette recoloring for notes and note splashes.
     pub disableNoteRGB: bool,
     /// Draws a live notes-per-second counter during gameplay.
@@ -131,6 +141,8 @@ pub struct ClientPrefsData {
     pub ghostTapping: bool,
     pub noReset: bool,
     pub hitsoundVolume: f32,
+    /// JS Engine `hitsoundType`: file stem under `sounds/hitsounds`, or `none`.
+    pub hitsoundType: String,
     pub pauseMusic: String,
     pub checkForUpdates: bool,
     pub safeFrames: f32,
@@ -232,6 +244,9 @@ impl Default for ClientPrefsData {
             autoPause: true,
             lowQuality: false,
             cacheOnGPU: false,
+            dynamicSpawnTime: true,
+            noteSpawnTime: 1.0,
+            resolution: "1280x720".to_string(),
             framerate: 60,
             noteSkin: "Default".to_string(),
             splashSkin: "Psych".to_string(),
@@ -240,6 +255,8 @@ impl Default for ClientPrefsData {
             sustainSplashLimit: 15,
             noteSplashes: true,
             oppNoteSplashes: true,
+            noteColorStyle: "Normal".to_string(),
+            rainbowTime: 5.0,
             disableNoteRGB: false,
             showNPS: true,
             showNotes: true,
@@ -272,6 +289,7 @@ impl Default for ClientPrefsData {
             ghostTapping: true,
             noReset: false,
             hitsoundVolume: 0.0,
+            hitsoundType: "osu!mania".to_string(),
             pauseMusic: "Tea Time".to_string(),
             checkForUpdates: true,
             safeFrames: 10.0,
@@ -361,8 +379,20 @@ impl Default for ClientPrefsData {
     }
 }
 
+/// Parses JS Engine's `WIDTHxHEIGHT` resolution strings.
+pub fn parse_resolution(value: &str) -> Option<(i32, i32)> {
+    let (width, height) = value.trim().split_once(['x', 'X'])?;
+    let width = width.trim().parse::<i32>().ok()?;
+    let height = height.trim().parse::<i32>().ok()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 impl ClientPrefsData {
     const SAVE_PATH: &'static str = "save/client_prefs.json";
+
+    pub fn window_size(&self) -> Option<(i32, i32)> {
+        parse_resolution(&self.resolution)
+    }
 
     pub fn load() -> Self {
         fs::read_to_string(Self::SAVE_PATH)
@@ -396,6 +426,28 @@ mod tests {
     #[test]
     fn guitar_hero_sustains_are_disabled_by_default() {
         assert!(!ClientPrefsData::default().guitarHeroSustains);
+    }
+
+    #[test]
+    fn js_engine_graphics_and_note_style_defaults_are_preserved() {
+        let defaults = ClientPrefsData::default();
+        assert!(defaults.dynamicSpawnTime);
+        assert_eq!(defaults.noteSpawnTime, 1.0);
+        assert_eq!(defaults.resolution, "1280x720");
+        assert_eq!(defaults.noteColorStyle, "Normal");
+        assert_eq!(defaults.rainbowTime, 5.0);
+        assert_eq!(defaults.hitsoundType, "osu!mania");
+    }
+
+    #[test]
+    fn resolution_strings_require_two_positive_numbers() {
+        use super::parse_resolution;
+
+        assert_eq!(parse_resolution("1280x720"), Some((1280, 720)));
+        assert_eq!(parse_resolution(" 3840X2160 "), Some((3840, 2160)));
+        assert_eq!(parse_resolution("1280"), None);
+        assert_eq!(parse_resolution("0x720"), None);
+        assert_eq!(parse_resolution("widex720"), None);
     }
 
     #[test]

@@ -60,15 +60,21 @@ El EXE acepta argumentos para iniciar una canción sin pasar por el título ni p
 
 ~~~bat
 "Rust Engine FNF.exe" --song 2hot --difficulty normal --render --fps 60 --exit-after-render
+"Rust Engine FNF.exe" --chart "mods/My Pack/data/custom/custom-hard.json" --render
+"Rust Engine FNF.exe" --render-folder "mods/My Pack" --fps 60 --exit-after-render
 ~~~
 
 - `--song <cancion>`: nombre o clave de Freeplay (por ejemplo `2hot` o `Lit Up`).
+- `--chart <archivo>`: inicia un chart JSON directo, sin resolverlo contra Freeplay.
+- `--render-folder <carpeta>`: renderiza todos los charts `.json` de la carpeta, incluidas subcarpetas de un modpack. Implica `--render`.
 - `--difficulty <nombre>`: `Easy`, `Normal` o `Hard`; por defecto usa `Normal`.
 - `--render`: activa Classic Rendering Mode solo durante esa ejecución.
 - `--fps <1-1000>`, `--quality <1-100>` y `--lossless`: ajustan la captura clásica sin guardar los cambios en `save/client_prefs.json`.
-- `--exit-after-render`: cierra el juego cuando termina la captura.
+- `--exit-after-render`: cierra el juego cuando termina la captura (o el lote completo de `--render-folder`).
 
-Durante una captura clásica el juego activa botplay automáticamente, igual que JS Engine, para que el render no dependa de entradas del usuario ni de la preferencia Botplay. Las capturas se guardan en `assets/gameRenders/<cancion>/` con sufijos `-2`, `-3`… si la carpeta ya existe. Usa `--help` para ver la lista completa.
+Durante una captura clásica el juego activa botplay automáticamente, igual que JS Engine, para que el render no dependa de entradas del usuario ni de la preferencia Botplay. Al terminar aparece la pantalla **Rendering Complete**, con la canción, los frames, el tiempo tomado y la ruta de salida; pulsa ENTER para continuar. En el menú **Game Rendering → Render Song Folder** puedes elegir una carpeta con el selector nativo: el juego renderiza cada chart en orden, muestra el progreso entre canciones y permite detener el lote con ESC.
+
+Las capturas se guardan en `assets/gameRenders/<cancion>/` con sufijos `-2`, `-3`… si la carpeta ya existe. En renders por carpeta se añade la dificultad al nombre (`<cancion>-hard`, `<cancion>-normal`). Usa `--help` para ver la lista completa.
 
 ## Modo Online
 

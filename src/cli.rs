@@ -11,6 +11,8 @@ pub const HELP: &str = "\
 Rust Engine FNF - opciones de linea de comandos
 
   --song <cancion>        Inicia directamente una cancion de Freeplay.
+  --chart <archivo>       Inicia directamente un chart JSON (omite Freeplay).
+  --render-folder <ruta>  Renderiza todos los charts de una carpeta.
   --difficulty <nombre>   Dificultad a usar (por defecto, Normal).
   --render                Activa Classic Rendering Mode en esta ejecucion.
   --fps <1-1000>          Sobrescribe Video Framerate en esta ejecucion.
@@ -23,6 +25,8 @@ Rust Engine FNF - opciones de linea de comandos
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchOptions {
     pub song: Option<String>,
+    pub chart: Option<String>,
+    pub render_folder: Option<String>,
     pub difficulty: Option<String>,
     pub classic_render: bool,
     pub exit_after_render: bool,
@@ -48,6 +52,10 @@ impl LaunchOptions {
 
             match flag {
                 "--song" => options.song = Some(take_value(flag, inline, &mut args)?),
+                "--chart" => options.chart = Some(take_value(flag, inline, &mut args)?),
+                "--render-folder" => {
+                    options.render_folder = Some(take_value(flag, inline, &mut args)?)
+                }
                 "--difficulty" => options.difficulty = Some(take_value(flag, inline, &mut args)?),
                 "--fps" => {
                     let value = take_value(flag, inline, &mut args)?;
@@ -81,7 +89,24 @@ impl LaunchOptions {
             }
         }
 
-        if options.song.is_none() && options.difficulty.is_some() {
+        if options.song.is_some() && options.chart.is_some() {
+            return Err("--song y --chart no se pueden usar juntos.".to_string());
+        }
+        if options.render_folder.is_some() {
+            if options.song.is_some() || options.chart.is_some() {
+                return Err(
+                    "--render-folder no se puede usar junto con --song o --chart.".to_string(),
+                );
+            }
+            if options.difficulty.is_some() {
+                return Err("--difficulty no se puede usar junto con --render-folder.".to_string());
+            }
+            options.classic_render = true;
+        }
+        if options.chart.is_some() && options.difficulty.is_some() {
+            return Err("--difficulty no se puede usar junto con --chart.".to_string());
+        }
+        if options.song.is_none() && options.chart.is_none() && options.difficulty.is_some() {
             return Err("--difficulty solo se puede usar junto con --song.".to_string());
         }
 
@@ -252,6 +277,76 @@ mod tests {
         assert_eq!(options.quality, Some(80));
         assert!(options.lossless);
         assert!(!options.help);
+    }
+
+    #[test]
+    fn accepts_a_direct_chart_path_without_a_freeplay_song() {
+        let options = LaunchOptions::parse(
+            [
+                "--chart",
+                "mods/My Pack/songs/custom/custom-hard.json",
+                "--render",
+            ]
+            .map(str::to_string),
+        )
+        .expect("valid chart launch");
+
+        assert_eq!(
+            options.chart.as_deref(),
+            Some("mods/My Pack/songs/custom/custom-hard.json")
+        );
+        assert!(options.song.is_none());
+        assert!(options.classic_render);
+        assert!(
+            LaunchOptions::parse(["--chart", "a.json", "--song", "2hot"].map(str::to_string))
+                .is_err()
+        );
+        assert!(
+            LaunchOptions::parse(["--chart", "a.json", "--difficulty", "Hard"].map(str::to_string))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn accepts_a_folder_render_and_forces_classic_rendering() {
+        let options = LaunchOptions::parse(
+            [
+                "--render-folder",
+                "mods/My Pack",
+                "--render",
+                "--fps",
+                "30",
+                "--exit-after-render",
+            ]
+            .map(str::to_string),
+        )
+        .expect("valid folder render");
+        assert_eq!(options.render_folder.as_deref(), Some("mods/My Pack"));
+        assert!(options.classic_render);
+        assert_eq!(options.target_fps, Some(30));
+
+        let options = LaunchOptions::parse(["--render-folder", "mods/pack"].map(str::to_string))
+            .expect("folder render implies classic rendering");
+        assert!(options.classic_render);
+
+        assert!(
+            LaunchOptions::parse(
+                ["--render-folder", "mods/pack", "--song", "2hot"].map(str::to_string)
+            )
+            .is_err()
+        );
+        assert!(
+            LaunchOptions::parse(
+                ["--render-folder", "mods/pack", "--chart", "a.json"].map(str::to_string)
+            )
+            .is_err()
+        );
+        assert!(
+            LaunchOptions::parse(
+                ["--render-folder", "mods/pack", "--difficulty", "Hard"].map(str::to_string)
+            )
+            .is_err()
+        );
     }
 
     #[test]

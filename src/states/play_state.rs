@@ -37,8 +37,9 @@ use crate::backend::{
 use crate::canvas::{CANVAS_HEIGHT, CANVAS_WIDTH, set_canvas_camera};
 use crate::objects::{
     ABotSpeaker, Bar, CharacterSprite, GameCamera, HealthIcon, HudPopup, HudTextPopup, Note,
-    NoteAtlas, NoteHoldCover, NoteHoldCoverAssets, NoteSplash, StageWorld, StrumAnimation,
-    StrumNote, default_note_atlas, default_note_splash_atlas, note_rgb, vanilla_song_stage,
+    NoteAtlas, NoteColorStyle, NoteColorTextures, NoteHoldCover, NoteHoldCoverAssets, NoteSplash,
+    StageWorld, StrumAnimation, StrumNote, default_note_atlas, default_note_splash_atlas,
+    note_color, note_rgb, vanilla_song_stage,
 };
 use crate::states::client_prefs::ClientPrefs;
 use crate::states::controls::GamepadInput;
@@ -1068,6 +1069,26 @@ async fn load_audio_track(path: &Path) -> Result<Sound, String> {
         .map_err(|error| format!("No se pudo decodificar {}: {error}", path.display()))
 }
 
+/// Loads the configured JS Engine hitsound. `None` disables it; a missing
+/// custom file falls back to Rust Engine's original `hitsound.ogg`.
+async fn load_player_hitsound(hitsound_type: &str) -> Option<Sound> {
+    let hitsound_type = hitsound_type.trim();
+    if hitsound_type.is_empty() || hitsound_type.eq_ignore_ascii_case("none") {
+        return None;
+    }
+
+    let custom_path = format!(
+        "assets/shared/sounds/hitsounds/{}.ogg",
+        hitsound_type.to_lowercase()
+    );
+    if let Ok(sound) = mod_support::load_sound(&custom_path).await {
+        return Some(sound);
+    }
+    mod_support::load_sound("assets/sounds/hitsound.ogg")
+        .await
+        .ok()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HudTextAlign {
     Left,
@@ -1399,6 +1420,7 @@ pub struct PlayState {
     pub noteRgbTextures: Vec<Texture2D>,
     pub pixelNoteRgbTextures: Vec<Texture2D>,
     pub pixelNoteEndRgbTextures: Vec<Texture2D>,
+    pub noteColorTextures: NoteColorTextures,
     pub hurtNoteRgbTexture: Option<Texture2D>,
     pub hurtPixelNoteRgbTexture: Option<Texture2D>,
     pub hurtPixelNoteEndRgbTexture: Option<Texture2D>,
@@ -1457,6 +1479,131 @@ pub struct PlayState {
 
     pub hudFont: Option<Font>,
     pub pixelFont: Option<Font>,
+}
+
+/// Builds the note/splash atlases required by the selected note color style.
+/// Only the active style is baked, and Quant-Based generates palettes solely
+/// for the quant indices the chart actually uses.
+#[allow(clippy::too_many_arguments)]
+fn load_note_color_textures(
+    style: NoteColorStyle,
+    note_skin_path: &str,
+    pixel_note_skin_path: &str,
+    pixel_note_end_path: &str,
+    splash_path: &str,
+    electric_splash_path: &str,
+    chart: &SongChart,
+    filter: FilterMode,
+) -> Result<NoteColorTextures, String> {
+    let mut textures = NoteColorTextures::default();
+    let load_one = |path: &str,
+                    palette: &[[f32; 3]; 3],
+                    pixel_amount: usize,
+                    filter: FilterMode|
+     -> Result<Option<Texture2D>, String> {
+        Ok(note_rgb::load_recolored_textures(
+            path,
+            std::slice::from_ref(palette),
+            pixel_amount,
+            filter,
+        )?
+        .pop())
+    };
+
+    // Tinted styles always need the white silhouette, including the fallback
+    // path for a Quant-Based note whose palette could not be baked.
+    textures.tinted_note = load_one(note_skin_path, &note_color::SILHOUETTE_PALETTE, 1, filter)?;
+    textures.tinted_pixel_note = load_one(
+        pixel_note_skin_path,
+        &note_color::SILHOUETTE_PALETTE,
+        1,
+        FilterMode::Nearest,
+    )?;
+    textures.tinted_pixel_end = load_one(
+        pixel_note_end_path,
+        &note_color::SILHOUETTE_PALETTE,
+        1,
+        FilterMode::Nearest,
+    )?;
+    textures.tinted_splash = load_one(splash_path, &note_color::SILHOUETTE_PALETTE, 1, filter)?;
+    textures.tinted_pixel_splash = load_one(
+        splash_path,
+        &note_color::SILHOUETTE_PALETTE,
+        6,
+        FilterMode::Nearest,
+    )?;
+    textures.tinted_electric_splash = load_one(
+        electric_splash_path,
+        &note_color::SILHOUETTE_PALETTE,
+        1,
+        filter,
+    )?;
+    textures.tinted_electric_pixel_splash = load_one(
+        electric_splash_path,
+        &note_color::SILHOUETTE_PALETTE,
+        6,
+        FilterMode::Nearest,
+    )?;
+
+    if style == NoteColorStyle::Grayscale {
+        textures.gray_note = load_one(note_skin_path, &note_color::GRAY_PALETTE, 1, filter)?;
+        textures.gray_pixel_note = load_one(
+            pixel_note_skin_path,
+            &note_color::GRAY_PALETTE,
+            1,
+            FilterMode::Nearest,
+        )?;
+        textures.gray_pixel_end = load_one(
+            pixel_note_end_path,
+            &note_color::GRAY_PALETTE,
+            1,
+            FilterMode::Nearest,
+        )?;
+        textures.gray_splash = load_one(splash_path, &note_color::GRAY_PALETTE, 1, filter)?;
+        textures.gray_pixel_splash = load_one(
+            splash_path,
+            &note_color::GRAY_PALETTE,
+            6,
+            FilterMode::Nearest,
+        )?;
+        textures.gray_electric_splash =
+            load_one(electric_splash_path, &note_color::GRAY_PALETTE, 1, filter)?;
+        textures.gray_electric_pixel_splash = load_one(
+            electric_splash_path,
+            &note_color::GRAY_PALETTE,
+            6,
+            FilterMode::Nearest,
+        )?;
+    } else if style == NoteColorStyle::QuantBased {
+        let mut used = [false; note_color::QUANT_STEPS.len()];
+        for note in &chart.notes {
+            let index = note_color::quant_index(note.strumTime, chart.bpm, &chart.bpmChanges);
+            used[index] = true;
+        }
+        let mut palettes = Vec::new();
+        for (index, is_used) in used.iter().enumerate() {
+            if *is_used {
+                textures.quant_slots[index] = Some(palettes.len());
+                palettes.push(note_color::QUANT_PALETTES[index]);
+            }
+        }
+        if !palettes.is_empty() {
+            textures.quant_notes =
+                note_rgb::load_recolored_textures(note_skin_path, &palettes, 1, filter)?;
+            textures.quant_pixel_notes = note_rgb::load_recolored_textures(
+                pixel_note_skin_path,
+                &palettes,
+                1,
+                FilterMode::Nearest,
+            )?;
+            textures.quant_splashes =
+                note_rgb::load_recolored_textures(splash_path, &palettes, 1, filter)?;
+            textures.quant_pixel_splashes =
+                note_rgb::load_recolored_textures(splash_path, &palettes, 6, FilterMode::Nearest)?;
+        }
+    }
+
+    Ok(textures)
 }
 
 impl PlayState {
@@ -1712,6 +1859,7 @@ impl PlayState {
             noteRgbTextures: Vec::new(),
             pixelNoteRgbTextures: Vec::new(),
             pixelNoteEndRgbTextures: Vec::new(),
+            noteColorTextures: NoteColorTextures::default(),
             hurtNoteRgbTexture: None,
             hurtPixelNoteRgbTexture: None,
             hurtPixelNoteEndRgbTexture: None,
@@ -5165,6 +5313,29 @@ impl PlayState {
             )?;
             hurtPixelNoteRgbTexture = hurt.pop();
         }
+
+        // Note Color Styles reuse the same RGB palette masks as Psych/JS
+        // Engine. Normal keeps the existing lane textures untouched.
+        let note_color_style = NoteColorStyle::from_value(&self.ClientPrefs.data.noteColorStyle);
+        let noteColorTextures = if rgbEnabled && !note_color_style.is_normal() {
+            load_note_color_textures(
+                note_color_style,
+                &note_skin_path,
+                &pixel_note_skin_path,
+                &pixel_note_end_path,
+                &splash_rgb_source_path,
+                "assets/images/noteSplashes/noteSplashes-electric.png",
+                &chart,
+                if self.ClientPrefs.data.antialiasing {
+                    FilterMode::Linear
+                } else {
+                    FilterMode::Nearest
+                },
+            )?
+        } else {
+            NoteColorTextures::default()
+        };
+
         let note_skin_xml = note_skin_path.trim_end_matches(".png").to_string() + ".xml";
         let noteAtlas = mod_support::read_asset_text(&note_skin_xml)
             .ok()
@@ -5282,9 +5453,7 @@ impl PlayState {
             },
             None => None,
         };
-        let hitSound = mod_support::load_sound("assets/sounds/hitsound.ogg")
-            .await
-            .ok();
+        let hitSound = load_player_hitsound(&self.ClientPrefs.data.hitsoundType).await;
 
         for sound in [
             self.instrumental.as_ref(),
@@ -5401,6 +5570,7 @@ impl PlayState {
         self.noteRgbTextures = noteRgbTextures;
         self.pixelNoteRgbTextures = pixelNoteRgbTextures;
         self.pixelNoteEndRgbTextures = pixelNoteEndRgbTextures;
+        self.noteColorTextures = noteColorTextures;
         self.hurtNoteRgbTexture = hurtNoteRgbTexture;
         self.hurtPixelNoteRgbTexture = hurtPixelNoteRgbTexture;
         self.hurtPixelNoteEndRgbTexture = hurtPixelNoteEndRgbTexture;
@@ -5763,6 +5933,7 @@ impl PlayState {
             .iter()
             .chain(self.noteSplashRgbTextures.iter())
             .chain(self.noteSplashElectricRgbTextures.iter())
+            .chain(self.noteColorTextures.iter())
             .chain(std::iter::once(&self.noteTexture).filter_map(Option::as_ref))
             .chain(std::iter::once(&self.noteSplashTexture).filter_map(Option::as_ref))
             .chain(std::iter::once(&self.noteSplashElectricTexture).filter_map(Option::as_ref))
@@ -5963,6 +6134,7 @@ impl PlayState {
             noteType,
             animSuffix,
             gfNote,
+            mustPress,
             noAnimation,
             noMissAnimation,
             hitCausesMiss,
@@ -5978,6 +6150,7 @@ impl PlayState {
                 note.noteType.clone(),
                 note.animSuffix.clone(),
                 note.gfNote,
+                note.mustPress,
                 note.noAnimation,
                 note.noMissAnimation,
                 note.hitCausesMiss,
@@ -6044,7 +6217,13 @@ impl PlayState {
                 self.iconP3.bump(1.12);
             }
             if !noteSplashDisabled && sustainLength <= 0.0 {
-                self.spawn_note_splash_with_style(lane, controlled_side, noteType == "Hurt Note");
+                self.spawn_note_splash_with_style(
+                    lane,
+                    controlled_side,
+                    noteType == "Hurt Note",
+                    strumTime,
+                    mustPress,
+                );
             }
             return false;
         }
@@ -6130,7 +6309,7 @@ impl PlayState {
         )
         .await;
         if self.lastJudgementNoteSplash && !noteSplashDisabled {
-            self.spawn_note_splash(lane, controlled_side);
+            self.spawn_note_splash(lane, controlled_side, strumTime, mustPress);
         }
         true
     }
@@ -6216,13 +6395,20 @@ impl PlayState {
         } else {
             1 - local_side
         };
-        let (chart_note_type, chart_anim_suffix, chart_gf_note, chart_no_animation) = {
+        let (
+            chart_note_type,
+            chart_anim_suffix,
+            chart_gf_note,
+            chart_no_animation,
+            chart_must_press,
+        ) = {
             let note = &self.notes[index];
             (
                 note.noteType.clone(),
                 note.animSuffix.clone(),
                 note.gfNote,
                 note.noAnimation,
+                note.mustPress,
             )
         };
         let note_type = if note_type.is_empty() {
@@ -6310,14 +6496,55 @@ impl PlayState {
             strum.press(true, self.isPixelStage);
         }
         if sustain_length <= 0.0 {
-            self.spawn_note_splash_with_style(lane, remote_side, note_type == "Hurt Note");
+            self.spawn_note_splash_with_style(
+                lane,
+                remote_side,
+                note_type == "Hurt Note",
+                strum_time,
+                chart_must_press,
+            );
         }
     }
-    fn spawn_note_splash(&mut self, lane: usize, player: usize) {
-        self.spawn_note_splash_with_style(lane, player, false);
+    fn note_color_character(&self, must_press: bool, gf_note: bool) -> [u8; 3] {
+        // JS Engine reads the health color array of the character that owns
+        // the note. Rust has no GF health color yet, so GF notes fall back to
+        // the opponent color (whose default is also red).
+        if gf_note || !must_press {
+            self.dadHealthColorArray
+        } else {
+            self.boyfriendHealthColorArray
+        }
     }
 
-    fn spawn_note_splash_with_style(&mut self, lane: usize, player: usize, electric: bool) {
+    fn note_style_tint(
+        &self,
+        style: NoteColorStyle,
+        note_time: f32,
+        must_press: bool,
+        gf_note: bool,
+    ) -> Color {
+        style.main_color(
+            note_time,
+            self.songBaseBpm,
+            &self.bpmChanges,
+            self.ClientPrefs.data.rainbowTime,
+            self.crochet,
+            self.note_color_character(must_press, gf_note),
+        )
+    }
+
+    fn spawn_note_splash(&mut self, lane: usize, player: usize, note_time: f32, must_press: bool) {
+        self.spawn_note_splash_with_style(lane, player, false, note_time, must_press);
+    }
+
+    fn spawn_note_splash_with_style(
+        &mut self,
+        lane: usize,
+        player: usize,
+        electric: bool,
+        note_time: f32,
+        must_press: bool,
+    ) {
         if !self.ClientPrefs.data.noteSplashes {
             return;
         }
@@ -6355,6 +6582,16 @@ impl PlayState {
             &self.ClientPrefs.data.splashSkin,
         );
         splash.set_electric(electric);
+        let style = NoteColorStyle::from_value(&self.ClientPrefs.data.noteColorStyle);
+        if !style.is_normal() && !self.disableNoteRGB {
+            splash.set_tint(self.note_style_tint(style, note_time, must_press, false));
+            if style == NoteColorStyle::QuantBased {
+                let index = note_color::quant_index(note_time, self.songBaseBpm, &self.bpmChanges);
+                if let Some(slot) = self.noteColorTextures.quant_slots[index] {
+                    splash.style_slot = slot;
+                }
+            }
+        }
         let limit = self.ClientPrefs.data.splashLimit;
         trim_receptor_effects(&mut self.noteSplashes, limit, |splash| {
             splash.player == player && splash.lane == lane
@@ -7543,6 +7780,7 @@ impl PlayState {
                 note_type,
                 anim_suffix,
                 gf_note,
+                must_press,
                 no_animation,
                 hit_health,
             ) = self.notes.get(index).map_or(
@@ -7552,6 +7790,7 @@ impl PlayState {
                     0.0,
                     String::new(),
                     String::new(),
+                    false,
                     false,
                     false,
                     0.0,
@@ -7564,6 +7803,7 @@ impl PlayState {
                         note.noteType.clone(),
                         note.animSuffix.clone(),
                         note.gfNote,
+                        note.mustPress,
                         note.noAnimation,
                         note.hitHealth,
                     )
@@ -7617,7 +7857,13 @@ impl PlayState {
             {
                 strum.press(true, self.isPixelStage);
             }
-            self.spawn_note_splash_with_style(lane, autoplay_side, note_type == "Hurt Note");
+            self.spawn_note_splash_with_style(
+                lane,
+                autoplay_side,
+                note_type == "Hurt Note",
+                strum_time,
+                must_press,
+            );
             // Psych checks the 10% floor before every opponent note, so a
             // burst stops draining once the bar reaches the floor.
             if self.ClientPrefs.data.opponentDrain {
@@ -8372,6 +8618,10 @@ impl PlayState {
             && (!self.noteRgbTextures.is_empty() || !self.pixelNoteRgbTextures.is_empty());
         let isPixelStage = self.isPixelStage;
         let songPosition = self.songPosition;
+        let note_style = NoteColorStyle::from_value(&self.ClientPrefs.data.noteColorStyle);
+        let color_textures = &self.noteColorTextures;
+        let style_active =
+            usePreprocessedRgb && !note_style.is_normal() && !color_textures.is_empty();
         let strumY = if downScroll {
             CANVAS_HEIGHT - 150.0
         } else {
@@ -8418,11 +8668,25 @@ impl PlayState {
             0..0
         };
         let max_notes = self.ClientPrefs.data.maxNotes.max(0) as usize;
+        // JS Engine's note spawner only creates notes once they enter this
+        // window; Rust keeps the chart loaded, so enforce the same window
+        // visually. Notes already on screen stay visible until judged.
+        let spawn_window_ms = if self.ClientPrefs.data.dynamicSpawnTime {
+            1600.0 / self.songSpeed.max(0.01)
+        } else {
+            1600.0 * self.ClientPrefs.data.noteSpawnTime.max(0.01)
+        };
         let mut rendered_notes = 0usize;
         let mut skipped_notes = 0usize;
         for note in &self.notes[visible_notes] {
             if note.missed {
                 continue;
+            }
+            if note.strumTime.is_finite()
+                && songPosition.is_finite()
+                && note.strumTime - songPosition >= spawn_window_ms
+            {
+                break;
             }
             let note_side = psych_note_strum_side(note.mustPress, opponent_play);
             let side_alpha = opponent_side_alpha(
@@ -8452,32 +8716,132 @@ impl PlayState {
                 let lane = note.noteData.min(3);
                 let isHurt = note.noteType == "Hurt Note";
                 let usePalette = usePreprocessedRgb;
-                let texture = if usePalette {
-                    if isHurt {
+                let mut tint = note_color::white();
+                let (texture, pixelTexture, pixelEndTexture) = if style_active && !isHurt {
+                    match note_style {
+                        NoteColorStyle::QuantBased => {
+                            let quant_index = note_color::quant_index(
+                                note.strumTime,
+                                self.songBaseBpm,
+                                &self.bpmChanges,
+                            );
+                            if let Some(slot) = color_textures.quant_slots[quant_index]
+                                && let Some(baked) = color_textures.quant_notes.get(slot)
+                            {
+                                (
+                                    baked,
+                                    color_textures
+                                        .quant_pixel_notes
+                                        .get(slot)
+                                        .or(originalPixelTexture),
+                                    color_textures
+                                        .tinted_pixel_end
+                                        .as_ref()
+                                        .or(originalPixelEndTexture),
+                                )
+                            } else {
+                                tint = note_color::color_from_rgb(
+                                    note_color::QUANT_PALETTES[quant_index][0],
+                                );
+                                (
+                                    color_textures
+                                        .tinted_note
+                                        .as_ref()
+                                        .unwrap_or(originalTexture),
+                                    color_textures
+                                        .tinted_pixel_note
+                                        .as_ref()
+                                        .or(originalPixelTexture),
+                                    color_textures
+                                        .tinted_pixel_end
+                                        .as_ref()
+                                        .or(originalPixelEndTexture),
+                                )
+                            }
+                        }
+                        NoteColorStyle::Grayscale => (
+                            color_textures.gray_note.as_ref().unwrap_or(originalTexture),
+                            color_textures
+                                .gray_pixel_note
+                                .as_ref()
+                                .or(originalPixelTexture),
+                            color_textures
+                                .gray_pixel_end
+                                .as_ref()
+                                .or(originalPixelEndTexture),
+                        ),
+                        NoteColorStyle::CharBased => {
+                            tint = note_style.tint(
+                                note.strumTime,
+                                self.songBaseBpm,
+                                &self.bpmChanges,
+                                self.ClientPrefs.data.rainbowTime,
+                                self.crochet,
+                                self.note_color_character(note.mustPress, note.gfNote),
+                            );
+                            (
+                                color_textures
+                                    .tinted_note
+                                    .as_ref()
+                                    .unwrap_or(originalTexture),
+                                color_textures
+                                    .tinted_pixel_note
+                                    .as_ref()
+                                    .or(originalPixelTexture),
+                                color_textures
+                                    .tinted_pixel_end
+                                    .as_ref()
+                                    .or(originalPixelEndTexture),
+                            )
+                        }
+                        NoteColorStyle::Rainbow => {
+                            tint = note_style.tint(
+                                note.strumTime,
+                                self.songBaseBpm,
+                                &self.bpmChanges,
+                                self.ClientPrefs.data.rainbowTime,
+                                self.crochet,
+                                self.note_color_character(note.mustPress, note.gfNote),
+                            );
+                            (
+                                color_textures
+                                    .tinted_note
+                                    .as_ref()
+                                    .unwrap_or(originalTexture),
+                                color_textures
+                                    .tinted_pixel_note
+                                    .as_ref()
+                                    .or(originalPixelTexture),
+                                color_textures
+                                    .tinted_pixel_end
+                                    .as_ref()
+                                    .or(originalPixelEndTexture),
+                            )
+                        }
+                        NoteColorStyle::Normal => (
+                            originalTexture,
+                            originalPixelTexture,
+                            originalPixelEndTexture,
+                        ),
+                    }
+                } else if usePalette {
+                    let texture = if isHurt {
                         self.hurtNoteRgbTexture
                             .as_ref()
                             .or_else(|| self.noteRgbTextures.get(lane))
                             .unwrap_or(originalTexture)
                     } else {
                         self.noteRgbTextures.get(lane).unwrap_or(originalTexture)
-                    }
-                } else {
-                    originalTexture
-                };
-                let pixelTexture = if usePalette {
-                    if isHurt {
+                    };
+                    let pixelTexture = if isHurt {
                         self.hurtPixelNoteRgbTexture
                             .as_ref()
                             .or_else(|| self.pixelNoteRgbTextures.get(lane))
                             .or(originalPixelTexture)
                     } else {
                         self.pixelNoteRgbTextures.get(lane).or(originalPixelTexture)
-                    }
-                } else {
-                    originalPixelTexture
-                };
-                let pixelEndTexture = if usePalette {
-                    if isHurt {
+                    };
+                    let pixelEndTexture = if isHurt {
                         self.hurtPixelNoteEndRgbTexture
                             .as_ref()
                             .or_else(|| self.pixelNoteEndRgbTextures.get(lane))
@@ -8486,9 +8850,14 @@ impl PlayState {
                         self.pixelNoteEndRgbTextures
                             .get(lane)
                             .or(originalPixelEndTexture)
-                    }
+                    };
+                    (texture, pixelTexture, pixelEndTexture)
                 } else {
-                    originalPixelEndTexture
+                    (
+                        originalTexture,
+                        originalPixelTexture,
+                        originalPixelEndTexture,
+                    )
                 };
 
                 note.draw(
@@ -8503,6 +8872,7 @@ impl PlayState {
                     songPosition,
                     strumY,
                     side_alpha,
+                    tint,
                 );
                 rendered_notes += 1;
             }
@@ -8569,13 +8939,55 @@ impl PlayState {
                 .iter()
                 .find(|strum| strum.player == splash.player && strum.noteData == splash.lane)
             {
+                let mut splash_tint = note_color::white();
                 let baked_texture = if self.disableNoteRGB {
                     None
                 } else if splash.electric {
+                    // Psych keeps the Hurt Note splash on its dedicated
+                    // electric atlas; the lane palette is already baked there.
                     if self.isPixelStage {
                         self.noteSplashElectricPixelRgbTextures.get(splash.lane)
                     } else {
                         self.noteSplashElectricRgbTextures.get(splash.lane)
+                    }
+                } else if style_active {
+                    match note_style {
+                        NoteColorStyle::Grayscale => {
+                            if self.isPixelStage {
+                                color_textures.gray_pixel_splash.as_ref()
+                            } else {
+                                color_textures.gray_splash.as_ref()
+                            }
+                        }
+                        NoteColorStyle::QuantBased => {
+                            let baked = if splash.style_slot != usize::MAX {
+                                if self.isPixelStage {
+                                    color_textures.quant_pixel_splashes.get(splash.style_slot)
+                                } else {
+                                    color_textures.quant_splashes.get(splash.style_slot)
+                                }
+                            } else {
+                                None
+                            };
+                            if baked.is_some() {
+                                baked
+                            } else {
+                                splash_tint = splash.tint;
+                                if self.isPixelStage {
+                                    color_textures.tinted_pixel_splash.as_ref()
+                                } else {
+                                    color_textures.tinted_splash.as_ref()
+                                }
+                            }
+                        }
+                        _ => {
+                            splash_tint = splash.tint;
+                            if self.isPixelStage {
+                                color_textures.tinted_pixel_splash.as_ref()
+                            } else {
+                                color_textures.tinted_splash.as_ref()
+                            }
+                        }
                     }
                 } else if self.isPixelStage {
                     self.noteSplashPixelRgbTextures.get(splash.lane)
@@ -8588,6 +9000,7 @@ impl PlayState {
                     strum.x,
                     strum.y,
                     side_alpha,
+                    splash_tint,
                 );
             }
         }

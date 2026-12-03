@@ -47,6 +47,29 @@ const MAIN_PAGE_LABELS: &[&str] = &[
 const MAIN_PAGE_ITEM_COUNT: usize = MAIN_PAGE_LABELS.len();
 const CHECKBOX_FPS: f32 = 24.0;
 const CHECKBOX_SCALE: f32 = 0.9;
+/// Same list order as JS Engine's Graphics settings.
+const RESOLUTION_CHOICES: &[&str] = &[
+    "16x9",
+    "32x18",
+    "64x36",
+    "128x72",
+    "214x120",
+    "256x144",
+    "480x270",
+    "640x360",
+    "960x540",
+    "1280x720",
+    "1920x1080",
+    "2560x1440",
+    "3840x2160",
+];
+const NOTE_COLOR_STYLES: &[&str] = &[
+    "Normal",
+    "Quant-Based",
+    "Char-Based",
+    "Grayscale",
+    "Rainbow",
+];
 
 /// Mirrors JS Engine's OptionsState camera: keep the selected category inside
 /// the visible content area instead of letting the list overflow the screen.
@@ -297,6 +320,7 @@ enum BoolKey {
     Antialiasing,
     Shaders,
     CacheOnGpu,
+    DynamicSpawnTime,
     HideHud,
     DisableNoteRGB,
     NoteSplashes,
@@ -357,6 +381,8 @@ enum FloatKey {
     HealthBarAlpha,
     OppNoteAlpha,
     HitsoundVolume,
+    NoteSpawnTime,
+    RainbowTime,
     #[cfg(feature = "mobile-controls")]
     MobileHitboxAlpha,
     #[cfg(feature = "mobile-controls")]
@@ -392,6 +418,9 @@ enum IntKey {
 enum StringKey {
     NoteSkin,
     SplashSkin,
+    HitsoundType,
+    NoteColorStyle,
+    Resolution,
     TimeBarType,
     PauseMusic,
     RatingType,
@@ -408,6 +437,8 @@ enum StringKey {
 enum ActionKey {
     #[cfg(feature = "mobile-controls")]
     EditMobileLayout,
+    #[cfg(not(target_os = "android"))]
+    RenderFolder,
 }
 
 #[derive(Clone, Debug)]
@@ -696,6 +727,7 @@ pub struct OptionsMenu {
     note_preview_palettes: [[[f32; 3]; 3]; 4],
     note_preview_pixel_mode: bool,
     note_preview_antialiasing: bool,
+    render_folder_requested: bool,
     #[cfg(feature = "mobile-controls")]
     mobileEditorRequested: bool,
 }
@@ -799,6 +831,7 @@ impl OptionsMenu {
             note_preview_palettes: [[[-1.0; 3]; 3]; 4],
             note_preview_pixel_mode: false,
             note_preview_antialiasing: antialiasing,
+            render_folder_requested: false,
             #[cfg(feature = "mobile-controls")]
             mobileEditorRequested: false,
         };
@@ -813,6 +846,12 @@ impl OptionsMenu {
     #[cfg(feature = "mobile-controls")]
     pub fn take_mobile_editor_request(&mut self) -> bool {
         std::mem::take(&mut self.mobileEditorRequested)
+    }
+
+    /// True after the user pressed the "Render Song Folder" action. The main
+    /// loop owns the native picker and starts the batch once Options closes.
+    pub fn take_render_folder_request(&mut self) -> bool {
+        std::mem::take(&mut self.render_folder_requested)
     }
 
     pub fn is_overlay(&self) -> bool {
@@ -882,6 +921,27 @@ impl OptionsMenu {
                     "GPU Caching",
                     "Allows textures to be cached by the GPU.",
                     BoolKey::CacheOnGpu,
+                ),
+                SettingRow::toggle(
+                    "Automatic Note Spawn Time",
+                    "If checked, notes spawn based on the scroll speed instead of a fixed time.\nDisable this if you use Lua Extra Keys.",
+                    BoolKey::DynamicSpawnTime,
+                ),
+                SettingRow::float(
+                    "Note Spawn Time",
+                    "How early notes appear when Automatic Note Spawn Time is off.",
+                    FloatKey::NoteSpawnTime,
+                    0.01,
+                    10.0,
+                    0.1,
+                    2,
+                    "X",
+                ),
+                SettingRow::choice(
+                    "Resolution",
+                    "Window resolution used by the game.",
+                    StringKey::Resolution,
+                    &RESOLUTION_CHOICES,
                 ),
                 SettingRow::toggle(
                     "Unlimited FPS",
@@ -992,9 +1052,31 @@ impl OptionsMenu {
                     1,
                     "",
                 ),
+                #[cfg(not(target_os = "android"))]
+                SettingRow::action(
+                    "Render Song Folder",
+                    "Pick a folder and render every chart inside it, including nested modpack folders.\nUses the current Framerate, Lossless and JPEG Quality settings.\nClassic Rendering Mode does not need to be enabled for this button.",
+                    ActionKey::RenderFolder,
+                ),
             ],
             MenuPage::Visuals => {
                 let mut rows = Vec::new();
+                rows.push(SettingRow::choice(
+                    "Note Color Style",
+                    "How would you like your notes colored?",
+                    StringKey::NoteColorStyle,
+                    &NOTE_COLOR_STYLES,
+                ));
+                rows.push(SettingRow::float(
+                    "Rainbow Note Shift Speed",
+                    "Seconds per full Rainbow color cycle.\nOnly visible with the Rainbow note color style.",
+                    FloatKey::RainbowTime,
+                    0.01,
+                    100.0,
+                    0.01,
+                    2,
+                    "s",
+                ));
                 let mut rating_quotes = discover_rating_quotes();
                 if !rating_quotes
                     .iter()
@@ -1371,6 +1453,15 @@ impl OptionsMenu {
                     2,
                     "%",
                 ),
+                SettingRow::choice(
+                    "Hitsound:",
+                    "What type of hitsound would you like?",
+                    StringKey::HitsoundType,
+                    &hitsound_choices(&self.data.hitsoundType)
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                ),
                 SettingRow::int(
                     "Rating Offset",
                     "Changes how late or early you have to hit for a Sick. Higher values mean later.",
@@ -1662,6 +1753,7 @@ impl OptionsMenu {
             BoolKey::Antialiasing => self.data.antialiasing,
             BoolKey::Shaders => self.data.shaders,
             BoolKey::CacheOnGpu => self.data.cacheOnGPU,
+            BoolKey::DynamicSpawnTime => self.data.dynamicSpawnTime,
             BoolKey::HideHud => self.data.hideHud,
             BoolKey::DisableNoteRGB => self.data.disableNoteRGB,
             BoolKey::NoteSplashes => self.data.noteSplashes,
@@ -1723,6 +1815,7 @@ impl OptionsMenu {
             BoolKey::Antialiasing => self.data.antialiasing = value,
             BoolKey::Shaders => self.data.shaders = value,
             BoolKey::CacheOnGpu => self.data.cacheOnGPU = value,
+            BoolKey::DynamicSpawnTime => self.data.dynamicSpawnTime = value,
             BoolKey::HideHud => self.data.hideHud = value,
             BoolKey::DisableNoteRGB => self.data.disableNoteRGB = value,
             BoolKey::NoteSplashes => self.data.noteSplashes = value,
@@ -1797,6 +1890,8 @@ impl OptionsMenu {
             FloatKey::HealthBarAlpha => self.data.healthBarAlpha,
             FloatKey::OppNoteAlpha => self.data.oppNoteAlpha,
             FloatKey::HitsoundVolume => self.data.hitsoundVolume,
+            FloatKey::NoteSpawnTime => self.data.noteSpawnTime,
+            FloatKey::RainbowTime => self.data.rainbowTime,
             #[cfg(feature = "mobile-controls")]
             FloatKey::MobileHitboxAlpha => self.data.hitboxalpha,
             #[cfg(feature = "mobile-controls")]
@@ -1819,6 +1914,8 @@ impl OptionsMenu {
             FloatKey::HealthBarAlpha => self.data.healthBarAlpha = value,
             FloatKey::OppNoteAlpha => self.data.oppNoteAlpha = value.clamp(0.0, 1.0),
             FloatKey::HitsoundVolume => self.data.hitsoundVolume = value,
+            FloatKey::NoteSpawnTime => self.data.noteSpawnTime = value,
+            FloatKey::RainbowTime => self.data.rainbowTime = value,
             #[cfg(feature = "mobile-controls")]
             FloatKey::MobileHitboxAlpha => self.data.hitboxalpha = value,
             #[cfg(feature = "mobile-controls")]
@@ -1877,6 +1974,9 @@ impl OptionsMenu {
         match key {
             StringKey::NoteSkin => self.data.noteSkin.clone(),
             StringKey::SplashSkin => self.data.splashSkin.clone(),
+            StringKey::HitsoundType => self.data.hitsoundType.clone(),
+            StringKey::NoteColorStyle => self.data.noteColorStyle.clone(),
+            StringKey::Resolution => self.data.resolution.clone(),
             StringKey::TimeBarType => self.data.timeBarType.clone(),
             StringKey::PauseMusic => self.data.pauseMusic.clone(),
             StringKey::RatingType => self.data.ratingType.clone(),
@@ -1894,6 +1994,15 @@ impl OptionsMenu {
         match key {
             StringKey::NoteSkin => self.data.noteSkin = value,
             StringKey::SplashSkin => self.data.splashSkin = value,
+            StringKey::HitsoundType => self.data.hitsoundType = value,
+            StringKey::NoteColorStyle => self.data.noteColorStyle = value,
+            StringKey::Resolution => {
+                if let Some((width, height)) = crate::states::client_prefs::parse_resolution(&value)
+                {
+                    request_new_screen_size(width as f32, height as f32);
+                }
+                self.data.resolution = value;
+            }
             StringKey::TimeBarType => self.data.timeBarType = value,
             StringKey::PauseMusic => self.data.pauseMusic = value,
             StringKey::RatingType => self.data.ratingType = value,
@@ -2145,6 +2254,9 @@ impl OptionsMenu {
                 let default = match key {
                     StringKey::NoteSkin => defaults.noteSkin,
                     StringKey::SplashSkin => defaults.splashSkin,
+                    StringKey::HitsoundType => defaults.hitsoundType,
+                    StringKey::NoteColorStyle => defaults.noteColorStyle,
+                    StringKey::Resolution => defaults.resolution,
                     StringKey::TimeBarType => defaults.timeBarType,
                     StringKey::PauseMusic => defaults.pauseMusic,
                     StringKey::RatingType => defaults.ratingType,
@@ -2174,6 +2286,7 @@ impl OptionsMenu {
             BoolKey::Antialiasing => data.antialiasing,
             BoolKey::Shaders => data.shaders,
             BoolKey::CacheOnGpu => data.cacheOnGPU,
+            BoolKey::DynamicSpawnTime => data.dynamicSpawnTime,
             BoolKey::HideHud => data.hideHud,
             BoolKey::DisableNoteRGB => data.disableNoteRGB,
             BoolKey::NoteSplashes => data.noteSplashes,
@@ -2235,6 +2348,8 @@ impl OptionsMenu {
             FloatKey::HealthBarAlpha => data.healthBarAlpha,
             FloatKey::OppNoteAlpha => data.oppNoteAlpha,
             FloatKey::HitsoundVolume => data.hitsoundVolume,
+            FloatKey::NoteSpawnTime => data.noteSpawnTime,
+            FloatKey::RainbowTime => data.rainbowTime,
             #[cfg(feature = "mobile-controls")]
             FloatKey::MobileHitboxAlpha => data.hitboxalpha,
             #[cfg(feature = "mobile-controls")]
@@ -2948,6 +3063,15 @@ impl OptionsMenu {
             }) = self.rows.get(self.selected)
         {
             self.mobileEditorRequested = true;
+        }
+        #[cfg(not(target_os = "android"))]
+        if (mobile.accept_pressed || mobile.space_pressed)
+            && let Some(SettingRow {
+                value: SettingValue::Action(ActionKey::RenderFolder),
+                ..
+            }) = self.rows.get(self.selected)
+        {
+            self.render_folder_requested = true;
         }
         if mobile.reset_pressed {
             self.reset_current();
@@ -4258,6 +4382,43 @@ fn discover_splash_skins() -> Vec<String> {
     skins
 }
 
+/// Reads the same discovered list as JS Engine
+/// (`sounds/hitsounds/list.txt`). Names keep their display casing; the
+/// playback layer lowercases the file stem.
+fn discover_hitsounds() -> Vec<String> {
+    let mut hitsounds: Vec<String> = Vec::new();
+    for line in mod_support::merged_text_lines("assets/shared/sounds/hitsounds/list.txt") {
+        if hitsounds
+            .iter()
+            .any(|hitsound| hitsound.eq_ignore_ascii_case(&line))
+        {
+            continue;
+        }
+        hitsounds.push(line);
+    }
+    hitsounds
+}
+
+/// JS Engine hides the Hitsound row when no list exists, but Rust keeps the
+/// current value visible so legacy saves never lose the selection. `None`
+/// follows JS Engine's `hitsoundType != 'none'` check.
+fn hitsound_choices(current: &str) -> Vec<String> {
+    let mut choices = discover_hitsounds();
+    if !choices
+        .iter()
+        .any(|choice| choice.eq_ignore_ascii_case(current))
+    {
+        choices.push(current.to_string());
+    }
+    if !choices
+        .iter()
+        .any(|choice| choice.eq_ignore_ascii_case("None"))
+    {
+        choices.push("None".to_string());
+    }
+    choices
+}
+
 /// Psych stores rating styles in lowercase folders with spaces replaced by
 /// dashes, so `VS Impostor` and `vs-impostor` must be treated as the same
 /// option.
@@ -4510,7 +4671,7 @@ mod tests {
     }
 
     #[test]
-    fn game_rendering_page_only_exposes_the_classic_renderer_options() {
+    fn game_rendering_page_exposes_the_classic_renderer_and_folder_action() {
         let source = include_str!("options.rs");
         let page = source
             .split("MenuPage::GameRendering =>")
@@ -4519,12 +4680,14 @@ mod tests {
             .split("MenuPage::Visuals =>")
             .next()
             .expect("Game Rendering page is bounded");
-        assert_eq!(page.matches("SettingRow::").count(), 4);
+        assert_eq!(page.matches("SettingRow::").count(), 5);
         for exact in [
             "\"Classic Rendering Mode\"",
             "\"Video Framerate\"",
             "\"Lossless Screenshots\"",
             "\"JPEG Quality\"",
+            "\"Render Song Folder\"",
+            "ActionKey::RenderFolder",
             "assets/gameRenders",
         ] {
             assert!(page.contains(exact), "missing {exact}");

@@ -7,7 +7,10 @@ mod objects;
 mod states;
 mod transitions;
 
-use crate::backend::game_renderer::{LegacyGameRenderer, LegacyRenderSettings};
+use crate::backend::game_renderer::{
+    LegacyGameRenderer, LegacyRenderSettings, RENDER_OUTPUT_ROOT, RenderSummary,
+};
+use crate::backend::render_folder;
 use crate::canvas::{current_viewport, set_canvas_camera};
 use macroquad::audio::set_master_volume;
 use macroquad::prelude::*;
@@ -28,8 +31,9 @@ use states::online::{OnlineAction, OnlineMenu, OnlineSong};
 use states::options::{OptionsEntry, OptionsMenu};
 use states::pause_menu::{PauseMenu, PauseMenuAction, PauseMenuAssets};
 use states::play_state::{LuaSongAction, PlayState};
+use states::rendering_done::{BatchInfo, RenderingDoneAction, RenderingDoneState};
 use states::results::{ResultsScreen, SongResults};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -86,10 +90,14 @@ impl OnlineGameplayPrefsSnapshot {
 }
 
 fn window_conf() -> Conf {
+    // Loading the persisted preferences here lets the window start at the
+    // resolution chosen in Graphics instead of resizing after the first frame.
+    let (window_width, window_height) =
+        ClientPrefsData::load().window_size().unwrap_or((1280, 720));
     let mut conf = Conf {
         window_title: format!("Rust Engine FNF {APP_VERSION}"),
-        window_width: 1280,
-        window_height: 720,
+        window_width,
+        window_height,
         window_resizable: true,
         high_dpi: true,
         fullscreen: false,
@@ -177,6 +185,148 @@ async fn load_cli_song(
     pace_frame();
     next_frame().await;
     Ok(())
+}
+
+async fn load_cli_chart(
+    play_state: &mut PlayState,
+    loading_screen: &mut LoadingScreen,
+    chart_path: &Path,
+) -> Result<PathBuf, String> {
+    if !chart_path.is_file() {
+        return Err(format!(
+            "No se encontro el chart '{}'.",
+            chart_path.display()
+        ));
+    }
+    let path = chart_path
+        .canonicalize()
+        .unwrap_or_else(|_| chart_path.to_path_buf());
+    println!("CLI: iniciando chart '{}'", path.display());
+    play_state.stopSongAudio();
+    loading_screen.draw("LOADING CHART...", 0.05);
+    pace_frame();
+    next_frame().await;
+    play_state
+        .loadSongFromJsonWithLoading(&path, loading_screen)
+        .await?;
+    loading_screen.draw("READY!", 1.0);
+    pace_frame();
+    next_frame().await;
+    Ok(path)
+}
+
+struct FolderRenderBatch {
+    charts: Vec<PathBuf>,
+    next_index: usize,
+    rendered: usize,
+    failures: Vec<(PathBuf, String)>,
+    total_frames: u64,
+    last_output: Option<PathBuf>,
+    started_at: Instant,
+    original_ffmpeg_mode: bool,
+}
+
+impl FolderRenderBatch {
+    fn new(charts: Vec<PathBuf>, original_ffmpeg_mode: bool) -> Self {
+        Self {
+            charts,
+            next_index: 0,
+            rendered: 0,
+            failures: Vec::new(),
+            total_frames: 0,
+            last_output: None,
+            started_at: Instant::now(),
+            original_ffmpeg_mode,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.charts.len()
+    }
+
+    fn has_next(&self) -> bool {
+        self.next_index < self.charts.len()
+    }
+
+    fn take_next(&mut self) -> Option<PathBuf> {
+        let path = self.charts.get(self.next_index)?.clone();
+        self.next_index += 1;
+        Some(path)
+    }
+
+    fn record(&mut self, summary: &RenderSummary) {
+        self.rendered += 1;
+        self.total_frames += summary.frames;
+        self.last_output = Some(summary.directory.clone());
+    }
+
+    fn info(&self, finished: bool) -> BatchInfo {
+        BatchInfo {
+            current: self.next_index.max(1).min(self.total()),
+            total: self.total(),
+            rendered: self.rendered,
+            failed: self.failures.len(),
+            total_frames: self.total_frames,
+            total_time: self.started_at.elapsed(),
+            finished,
+            next_song: self
+                .charts
+                .get(self.next_index)
+                .map(|path| render_folder::chart_display_name(path)),
+        }
+    }
+}
+
+async fn load_next_folder_chart(
+    play_state: &mut PlayState,
+    loading_screen: &mut LoadingScreen,
+    batch: &mut FolderRenderBatch,
+) -> Option<PathBuf> {
+    while let Some(path) = batch.take_next() {
+        loading_screen.draw(
+            &format!("LOADING RENDER {}/{}...", batch.next_index, batch.total()),
+            0.05,
+        );
+        pace_frame();
+        next_frame().await;
+        play_state.stopSongAudio();
+        match play_state
+            .loadSongFromJsonWithLoading(&path, loading_screen)
+            .await
+        {
+            Ok(()) => {
+                loading_screen.draw("READY!", 1.0);
+                pace_frame();
+                next_frame().await;
+                return Some(path);
+            }
+            Err(error) => {
+                eprintln!(
+                    "Render folder: no se pudo cargar {}: {error}",
+                    path.display()
+                );
+                batch.failures.push((path, error));
+            }
+        }
+    }
+    None
+}
+
+fn restore_folder_render_prefs(play_state: &mut PlayState, batch: &FolderRenderBatch) {
+    play_state.ClientPrefs.data.ffmpegMode = batch.original_ffmpeg_mode;
+    play_state.applyClientPrefs();
+}
+
+async fn ensure_freeplay_ready(
+    freeplay: &mut FreeplayState,
+    freeplay_loaded: &mut bool,
+    menu_music: &mut MenuMusic,
+) {
+    if !*freeplay_loaded {
+        *freeplay = FreeplayState::load().await;
+        *freeplay_loaded = true;
+    }
+    menu_music.start();
 }
 
 static PERFORMANCE_FRAME_LIMIT_FPS: AtomicU32 = AtomicU32::new(60);
@@ -512,7 +662,9 @@ async fn main() {
     let mut startup_prefs = ClientPrefsData::load();
     launch_options.apply_to_prefs(&mut startup_prefs);
     if launch_options.exit_after_render && !startup_prefs.ffmpegMode {
-        eprintln!("Error: --exit-after-render requiere Classic Rendering Mode. Agrega --render.");
+        eprintln!(
+            "Error: --exit-after-render requiere Classic Rendering Mode. Agrega --render o --render-folder."
+        );
         std::process::exit(2);
     }
     let antialiasing = startup_prefs.antialiasing;
@@ -661,30 +813,73 @@ async fn main() {
     let mut options_return_to_main_menu = false;
     let mut performance_overlay = PerformanceOverlay::default();
     let mut legacy_renderer = LegacyGameRenderer::default();
+    let mut rendering_done: Option<RenderingDoneState> = None;
+    let mut folder_batch: Option<FolderRenderBatch> = None;
+    let mut pending_folder_batch: Option<FolderRenderBatch> = None;
     let mut gamepad_input = GamepadInput::default();
     set_master_volume(play_state.ClientPrefs.data.masterVolume);
 
-    // `--song` bypasses the title and Freeplay menus entirely. The chart is
-    // resolved against the same catalog the menus use, so modded weeks and
-    // difficulty names behave exactly like a manual launch.
+    // `--song` and `--chart` bypass the title and Freeplay menus entirely.
+    // `--song` resolves against the same catalog the menus use; `--chart`
+    // loads an exact JSON file, which folder renders use for charts that are
+    // not registered in a week.
     let mut cli_render_started = false;
-    if let Some(song_query) = launch_options.song.as_deref() {
+    if launch_options.chart.is_some()
+        || launch_options.song.is_some()
+        || launch_options.render_folder.is_some()
+    {
         menu_music.stop();
         title_screen = None;
         main_menu = None;
-        if let Err(error) = load_cli_song(
-            &mut play_state,
-            &mut loading_screen,
-            song_query,
-            launch_options.difficulty.as_deref(),
-        )
-        .await
-        {
-            eprintln!("Error al iniciar la cancion: {error}");
-            std::process::exit(2);
+        if let Some(folder) = launch_options.render_folder.as_deref() {
+            match render_folder::scan_chart_folder(Path::new(folder)) {
+                Ok(charts) => {
+                    println!("CLI: renderizando {} charts de '{}'", charts.len(), folder);
+                    let mut batch =
+                        FolderRenderBatch::new(charts, play_state.ClientPrefs.data.ffmpegMode);
+                    if load_next_folder_chart(&mut play_state, &mut loading_screen, &mut batch)
+                        .await
+                        .is_none()
+                    {
+                        eprintln!("CLI: no se pudo cargar ningun chart de '{}'.", folder);
+                        std::process::exit(2);
+                    }
+                    folder_batch = Some(batch);
+                    transition_gameplay(
+                        &mut play_state,
+                        &mut loading_screen,
+                        WipeDirection::Reveal,
+                    )
+                    .await;
+                    in_freeplay = false;
+                }
+                Err(error) => {
+                    eprintln!("Error al renderizar la carpeta: {error}");
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            let launch_result = if let Some(chart) = launch_options.chart.as_deref() {
+                load_cli_chart(&mut play_state, &mut loading_screen, Path::new(chart))
+                    .await
+                    .map(|_| ())
+            } else {
+                let song_query = launch_options.song.as_deref().unwrap_or_default();
+                load_cli_song(
+                    &mut play_state,
+                    &mut loading_screen,
+                    song_query,
+                    launch_options.difficulty.as_deref(),
+                )
+                .await
+            };
+            if let Err(error) = launch_result {
+                eprintln!("Error al iniciar la cancion: {error}");
+                std::process::exit(2);
+            }
+            transition_gameplay(&mut play_state, &mut loading_screen, WipeDirection::Reveal).await;
+            in_freeplay = false;
         }
-        transition_gameplay(&mut play_state, &mut loading_screen, WipeDirection::Reveal).await;
-        in_freeplay = false;
     }
 
     loop {
@@ -704,14 +899,6 @@ async fn main() {
             .filter(|_| play_state.songLoaded);
         play_state.set_render_step(render_step);
         let elapsed = render_step.unwrap_or(real_elapsed);
-
-        // The song-end/results path `continue`s before the capture block, so
-        // exit here on the first frame after a started render. The final
-        // screenshot was already written on the previous iteration.
-        if launch_options.exit_after_render && cli_render_started && !play_state.songStarted {
-            println!("CLI: captura clasica terminada");
-            return;
-        }
 
         // Text fields own the keyboard completely. Do not let F2 or global
         // editor shortcuts steal keystrokes while the user is typing.
@@ -768,6 +955,7 @@ async fn main() {
             || character_select.is_some()
             || pause_menu.is_some()
             || game_over.is_some()
+            || rendering_done.is_some()
         {
             // Title, Main Menu and other menus share fixed navigation controls.
             mobile_controls.sample_standard_menu()
@@ -831,6 +1019,7 @@ async fn main() {
             && (pause_menu.is_none() || online_game_active)
             && game_over.is_none()
             && results_screen.is_none()
+            && rendering_done.is_none()
             && !in_freeplay
             && !text_input_focused;
         if gameplay_bindings_active {
@@ -854,6 +1043,131 @@ async fn main() {
             mobile_input.back_pressed = action_pressed(input_prefs, &gamepad_input, "back");
             mobile_input.pause_pressed |= action_pressed(input_prefs, &gamepad_input, "pause");
             mobile_input.reset_pressed = action_pressed(input_prefs, &gamepad_input, "reset");
+        }
+
+        // Rendering Complete owns the whole screen after a classic render.
+        // Folder renders can either continue with the next chart or return to
+        // Freeplay with the batch summary.
+        if rendering_done.is_some() {
+            let action = rendering_done
+                .as_mut()
+                .map(|done| done.update(elapsed, mobile_input))
+                .unwrap_or(RenderingDoneAction::Wait);
+            match action {
+                RenderingDoneAction::Wait => {}
+                RenderingDoneAction::Continue => {
+                    if let Some(batch) = folder_batch.as_mut() {
+                        if batch.has_next() {
+                            rendering_done = None;
+                            play_state.ClientPrefs.data.ffmpegMode = true;
+                            play_state.applyClientPrefs();
+                            play_state.stopSongAudio();
+                            if load_next_folder_chart(&mut play_state, &mut loading_screen, batch)
+                                .await
+                                .is_some()
+                            {
+                                in_freeplay = false;
+                                transition_gameplay(
+                                    &mut play_state,
+                                    &mut loading_screen,
+                                    WipeDirection::Reveal,
+                                )
+                                .await;
+                                continue;
+                            }
+                            let info = batch.info(true);
+                            let font = play_state.hudFont.clone();
+                            rendering_done = Some(
+                                RenderingDoneState::batch_final(
+                                    info,
+                                    PathBuf::from(RENDER_OUTPUT_ROOT),
+                                    font,
+                                )
+                                .await,
+                            );
+                        } else {
+                            let batch = folder_batch.take().expect("folder batch");
+                            restore_folder_render_prefs(&mut play_state, &batch);
+                            rendering_done = None;
+                            ensure_freeplay_ready(
+                                &mut freeplay,
+                                &mut freeplay_loaded,
+                                &mut menu_music,
+                            )
+                            .await;
+                            freeplay.status = format!(
+                                "Render folder complete: {} charts, {} frames.",
+                                batch.rendered, batch.total_frames
+                            );
+                            in_freeplay = true;
+                            transition_freeplay(
+                                &mut freeplay,
+                                &mut loading_screen,
+                                WipeDirection::Reveal,
+                            )
+                            .await;
+                            continue;
+                        }
+                    } else {
+                        let output = rendering_done
+                            .as_ref()
+                            .map(|done| done.output().clone())
+                            .unwrap_or_default();
+                        rendering_done = None;
+                        play_state.stopSongAudio();
+                        ensure_freeplay_ready(&mut freeplay, &mut freeplay_loaded, &mut menu_music)
+                            .await;
+                        if output.as_os_str().is_empty() {
+                            freeplay.status = "Render complete.".to_string();
+                        } else {
+                            freeplay.status = format!("Render complete: {}", output.display());
+                        }
+                        in_freeplay = true;
+                        transition_freeplay(
+                            &mut freeplay,
+                            &mut loading_screen,
+                            WipeDirection::Reveal,
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+                RenderingDoneAction::Cancel => {
+                    if let Some(batch) = folder_batch.take() {
+                        restore_folder_render_prefs(&mut play_state, &batch);
+                        rendering_done = None;
+                        ensure_freeplay_ready(&mut freeplay, &mut freeplay_loaded, &mut menu_music)
+                            .await;
+                        freeplay.status = if batch.rendered == 0 {
+                            "Render folder cancelled.".to_string()
+                        } else {
+                            format!(
+                                "Render folder cancelled after {} charts ({} frames).",
+                                batch.rendered, batch.total_frames
+                            )
+                        };
+                    } else {
+                        rendering_done = None;
+                        play_state.stopSongAudio();
+                        ensure_freeplay_ready(&mut freeplay, &mut freeplay_loaded, &mut menu_music)
+                            .await;
+                        freeplay.status = "Render cancelled.".to_string();
+                    }
+                    in_freeplay = true;
+                    transition_freeplay(&mut freeplay, &mut loading_screen, WipeDirection::Reveal)
+                        .await;
+                    continue;
+                }
+            }
+
+            if let Some(done) = rendering_done.as_ref() {
+                set_canvas_camera();
+                done.draw();
+                performance_overlay.draw(&play_state.ClientPrefs.data);
+                pace_frame();
+                next_frame().await;
+            }
+            continue;
         }
 
         // Results is its own screen: cover it before leaving for Freeplay.
@@ -1494,6 +1808,25 @@ async fn main() {
             } else {
                 menu.update(elapsed, mobile_input, &gamepad_input);
             }
+            #[cfg(not(target_os = "android"))]
+            if menu.take_render_folder_request() {
+                if let Some(root) = render_folder::pick_folder() {
+                    match render_folder::scan_chart_folder(&root) {
+                        Ok(charts) => {
+                            pending_folder_batch =
+                                Some(FolderRenderBatch::new(charts, menu.data.ffmpegMode));
+                            menu.close();
+                        }
+                        Err(error) => {
+                            rfd::MessageDialog::new()
+                                .set_level(rfd::MessageLevel::Warning)
+                                .set_title("Render Song Folder")
+                                .set_description(&error)
+                                .show();
+                        }
+                    }
+                }
+            }
             #[cfg(feature = "mobile-controls")]
             let launch_mobile_editor = menu.take_mobile_editor_request();
             set_canvas_camera();
@@ -1547,7 +1880,9 @@ async fn main() {
                             None
                         }
                     };
-                if options_return_to_main_menu {
+                if pending_folder_batch.is_some() {
+                    transition_options_menu(menu, &mut loading_screen, WipeDirection::Cover).await;
+                } else if options_return_to_main_menu {
                     transition_options_menu(menu, &mut loading_screen, WipeDirection::Cover).await;
                 } else if options_return_to_game {
                     if let Some(chart_path) = play_state.chartPath.clone() {
@@ -1611,6 +1946,42 @@ async fn main() {
                 }
 
                 options_menu = None;
+                if let Some(mut batch) = pending_folder_batch.take() {
+                    options_return_to_main_menu = false;
+                    options_return_to_game = false;
+                    pause_menu = None;
+                    game_over = None;
+                    in_freeplay = false;
+                    legacy_renderer.stop();
+                    play_state.stopSongAudio();
+                    play_state.ClientPrefs.data.ffmpegMode = true;
+                    play_state.applyClientPrefs();
+                    let loaded =
+                        load_next_folder_chart(&mut play_state, &mut loading_screen, &mut batch)
+                            .await
+                            .is_some();
+                    if loaded {
+                        transition_gameplay(
+                            &mut play_state,
+                            &mut loading_screen,
+                            WipeDirection::Reveal,
+                        )
+                        .await;
+                    } else {
+                        let info = batch.info(true);
+                        let font = play_state.hudFont.clone();
+                        rendering_done = Some(
+                            RenderingDoneState::batch_final(
+                                info,
+                                PathBuf::from(RENDER_OUTPUT_ROOT),
+                                font,
+                            )
+                            .await,
+                        );
+                    }
+                    folder_batch = Some(batch);
+                    continue;
+                }
                 if options_return_to_main_menu {
                     options_return_to_main_menu = false;
                     main_menu =
@@ -2689,6 +3060,129 @@ async fn main() {
                     online_game_active = false;
                 }
 
+                // A classic render ends on Rendering Complete instead of
+                // Results, matching JS Engine's RenderingDoneSubState. Folder
+                // batches record the chart, advance to the next one and only
+                // show their summary after the last chart.
+                if folder_batch.is_some() {
+                    let summary = legacy_renderer.finish();
+                    let mut rendered_summary = None;
+                    if let Some(batch) = folder_batch.as_mut() {
+                        if let Some(summary) = summary {
+                            batch.record(&summary);
+                            rendered_summary = Some(summary);
+                        } else {
+                            let path = play_state.chartPath.clone().unwrap_or_default();
+                            eprintln!("Render folder: no se pudo renderizar {}.", path.display());
+                            batch
+                                .failures
+                                .push((path, "classic renderer did not start".to_string()));
+                        }
+                    }
+                    play_state.stopSongAudio();
+
+                    if launch_options.exit_after_render {
+                        let batch = folder_batch.as_mut().expect("folder batch");
+                        if batch.has_next() {
+                            play_state.ClientPrefs.data.ffmpegMode = true;
+                            play_state.applyClientPrefs();
+                            if load_next_folder_chart(&mut play_state, &mut loading_screen, batch)
+                                .await
+                                .is_some()
+                            {
+                                in_freeplay = false;
+                                transition_gameplay(
+                                    &mut play_state,
+                                    &mut loading_screen,
+                                    WipeDirection::Reveal,
+                                )
+                                .await;
+                                continue;
+                            }
+                        }
+                        let info = batch.info(true);
+                        println!("CLI: render de carpeta terminado");
+                        println!(
+                            "CLI: {} charts, {} frames, {} fallidos -> {}",
+                            info.rendered, info.total_frames, info.failed, RENDER_OUTPUT_ROOT
+                        );
+                        std::process::exit(if info.rendered > 0 { 0 } else { 2 });
+                    }
+
+                    let batch = folder_batch.as_mut().expect("folder batch");
+                    let finished = !batch.has_next();
+                    let info = batch.info(finished);
+                    let font = play_state.hudFont.clone();
+                    if let Some(summary) = rendered_summary {
+                        rendering_done = Some(if finished {
+                            RenderingDoneState::batch_final(
+                                info,
+                                PathBuf::from(RENDER_OUTPUT_ROOT),
+                                font,
+                            )
+                            .await
+                        } else {
+                            RenderingDoneState::batch_song(summary, info, Some(3.0), font).await
+                        });
+                    } else if !finished {
+                        // A chart whose capture failed never gets a summary
+                        // screen; skip straight to the next chart.
+                        if load_next_folder_chart(&mut play_state, &mut loading_screen, batch)
+                            .await
+                            .is_some()
+                        {
+                            in_freeplay = false;
+                            transition_gameplay(
+                                &mut play_state,
+                                &mut loading_screen,
+                                WipeDirection::Reveal,
+                            )
+                            .await;
+                            continue;
+                        }
+                        let info = batch.info(true);
+                        rendering_done = Some(
+                            RenderingDoneState::batch_final(
+                                info,
+                                PathBuf::from(RENDER_OUTPUT_ROOT),
+                                font,
+                            )
+                            .await,
+                        );
+                    } else {
+                        rendering_done = Some(
+                            RenderingDoneState::batch_final(
+                                info,
+                                PathBuf::from(RENDER_OUTPUT_ROOT),
+                                font,
+                            )
+                            .await,
+                        );
+                    }
+                    continue;
+                }
+
+                if let Some(summary) = legacy_renderer.finish() {
+                    play_state.stopSongAudio();
+                    if launch_options.exit_after_render {
+                        println!("CLI: captura clasica terminada");
+                        println!(
+                            "CLI: {} frames, {:.2}s -> {}",
+                            summary.frames,
+                            summary.elapsed.as_secs_f64(),
+                            summary.directory.display()
+                        );
+                        return;
+                    }
+                    let font = play_state.hudFont.clone();
+                    rendering_done = Some(RenderingDoneState::single(summary, font).await);
+                    continue;
+                } else if launch_options.exit_after_render && play_state.ClientPrefs.data.ffmpegMode
+                {
+                    eprintln!("CLI: no se pudo iniciar la captura clasica.");
+                    std::process::exit(2);
+                }
+
                 let difficulty = play_state
                     .chartPath
                     .as_deref()
@@ -2818,22 +3312,32 @@ async fn main() {
         // Classic rendering keeps the camera view, the note field and the
         // regular HUD, but not editor/touch/performance overlays. Capture
         // happens before those helpers draw on top of the gameplay frame.
+        let render_label = if folder_batch.is_some() {
+            format!("{} [{}]", play_state.songName, play_state.difficultyName)
+        } else {
+            play_state.songName.clone()
+        };
         let prefs = &play_state.ClientPrefs.data;
-        legacy_renderer.prepare(
-            &play_state.songName,
-            LegacyRenderSettings {
-                enabled: prefs.ffmpegMode,
-                target_fps: prefs.targetFPS,
-                lossless: prefs.lossless,
-                quality: prefs.quality,
-            },
-            // The classic renderer is a singleplayer feature and must never
-            // save frames from an online match.
-            !online_game_active
-                && !play_state.onlineMultiplayer
-                && play_state.songLoaded
-                && play_state.songStarted,
-        );
+        let render_active = !online_game_active
+            && !play_state.onlineMultiplayer
+            && play_state.songLoaded
+            && play_state.songStarted;
+        let render_settings = LegacyRenderSettings {
+            enabled: prefs.ffmpegMode,
+            target_fps: prefs.targetFPS,
+            lossless: prefs.lossless,
+            quality: prefs.quality,
+        };
+        if folder_batch.is_some() {
+            legacy_renderer.prepare_labeled(
+                &play_state.songName,
+                &render_label,
+                render_settings,
+                render_active,
+            );
+        } else {
+            legacy_renderer.prepare(&play_state.songName, render_settings, render_active);
+        }
         if legacy_renderer.is_recording() && !play_state.paused {
             let frame = get_screen_data();
             legacy_renderer.capture(&frame, current_viewport());

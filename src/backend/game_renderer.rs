@@ -15,6 +15,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use image::ColorType;
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
@@ -55,12 +56,26 @@ impl LegacyRenderSettings {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct RenderSummary {
+    pub song: String,
+    pub directory: PathBuf,
+    pub frames: u64,
+    pub fps: i32,
+    pub elapsed: Duration,
+}
+
 #[derive(Debug)]
 struct RenderSession {
+    /// Stable song key used to detect song changes. It never changes while the
+    /// session is alive, even when the display label does.
     song: String,
+    /// Human-readable name shown on Rendering Complete.
+    label: String,
     directory: PathBuf,
     settings: LegacyRenderSettings,
     next_frame: u64,
+    started_at: Instant,
 }
 
 /// Owns the active classic-render session and writes its screenshot sequence.
@@ -99,12 +114,39 @@ impl LegacyGameRenderer {
         self.failed_song = None;
     }
 
+    /// Ends the active recording and returns everything the Rendering Complete
+    /// screen needs. `None` means no screenshots were being recorded.
+    pub fn finish(&mut self) -> Option<RenderSummary> {
+        let session = self.session.take()?;
+        self.failed_song = None;
+        Some(RenderSummary {
+            song: session.label,
+            directory: session.directory,
+            frames: session.next_frame,
+            fps: session.settings.target_fps(),
+            elapsed: session.started_at.elapsed(),
+        })
+    }
+
     /// Start, keep or stop the classic renderer for the current gameplay frame.
     ///
     /// `active` must be false for online matches, while no song is loaded and
     /// before the chart actually starts. Changing the song starts a fresh
     /// output folder, matching JS Engine's per-song render folders.
     pub fn prepare(&mut self, song: &str, settings: LegacyRenderSettings, active: bool) {
+        self.prepare_labeled(song, song, settings, active);
+    }
+
+    /// Same as [`Self::prepare`], but the output folder and Rendering Complete
+    /// screen use a different label. Folder renders use it to keep the song
+    /// name and difficulty visible in both places.
+    pub fn prepare_labeled(
+        &mut self,
+        song: &str,
+        label: &str,
+        settings: LegacyRenderSettings,
+        active: bool,
+    ) {
         if !active || !settings.enabled {
             self.stop();
             return;
@@ -120,7 +162,7 @@ impl LegacyGameRenderer {
             return;
         }
         self.session = None;
-        match start_session(song, settings) {
+        match start_session(song, label, settings) {
             Ok(session) => self.session = Some(session),
             Err(error) => {
                 eprintln!("Classic renderer: {error}");
@@ -162,18 +204,24 @@ impl LegacyGameRenderer {
     }
 }
 
-fn start_session(song: &str, settings: LegacyRenderSettings) -> Result<RenderSession, String> {
+fn start_session(
+    song: &str,
+    label: &str,
+    settings: LegacyRenderSettings,
+) -> Result<RenderSession, String> {
     let root = Path::new(RENDER_OUTPUT_ROOT);
     fs::create_dir_all(root)
         .map_err(|error| format!("no se pudo crear {}: {error}", root.display()))?;
-    let directory = unique_session_directory(&root.join(song_folder_name(song)));
+    let directory = unique_session_directory(&root.join(song_folder_name(label)));
     fs::create_dir_all(&directory)
         .map_err(|error| format!("no se pudo crear {}: {error}", directory.display()))?;
     Ok(RenderSession {
         song: song.to_string(),
+        label: label.to_string(),
         directory,
         settings,
         next_frame: 0,
+        started_at: Instant::now(),
     })
 }
 
@@ -298,6 +346,7 @@ mod tests {
     use macroquad::prelude::Image;
     use std::fs;
     use std::path::PathBuf;
+    use std::time::Instant;
 
     fn temp_dir(name: &str) -> PathBuf {
         let directory =
@@ -347,6 +396,7 @@ mod tests {
         assert_eq!(renderer.fixed_step_seconds(), None);
         renderer.session = Some(RenderSession {
             song: "Test".to_string(),
+            label: "Test".to_string(),
             directory: directory.clone(),
             settings: LegacyRenderSettings {
                 enabled: true,
@@ -355,6 +405,7 @@ mod tests {
                 quality: 50,
             },
             next_frame: 0,
+            started_at: std::time::Instant::now(),
         });
         let step = renderer.fixed_step_seconds().expect("render step");
         assert!((step - 1.0 / 60.0).abs() < 1e-6);
@@ -459,6 +510,7 @@ mod tests {
         let mut renderer = LegacyGameRenderer {
             session: Some(RenderSession {
                 song: "Test".to_string(),
+                label: "Test".to_string(),
                 directory: directory.clone(),
                 settings: LegacyRenderSettings {
                     enabled: true,
@@ -467,6 +519,7 @@ mod tests {
                     quality: 50,
                 },
                 next_frame: 0,
+                started_at: Instant::now(),
             }),
             failed_song: None,
         };
@@ -479,11 +532,41 @@ mod tests {
     }
 
     #[test]
+    fn finishing_a_render_reports_its_frames_and_directory() {
+        let directory = temp_dir("finish");
+        let mut renderer = LegacyGameRenderer {
+            session: Some(RenderSession {
+                song: "2Hot [Hard]".to_string(),
+                label: "2Hot [Hard]".to_string(),
+                directory: directory.clone(),
+                settings: LegacyRenderSettings {
+                    enabled: true,
+                    target_fps: 120,
+                    lossless: true,
+                    quality: 50,
+                },
+                next_frame: 7,
+                started_at: Instant::now(),
+            }),
+            failed_song: None,
+        };
+
+        let summary = renderer.finish().expect("render summary");
+        assert_eq!(summary.song, "2Hot [Hard]");
+        assert_eq!(summary.directory, directory);
+        assert_eq!(summary.frames, 7);
+        assert_eq!(summary.fps, 120);
+        assert!(!renderer.is_recording());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn broken_render_folders_stop_once_instead_of_retrying_every_frame() {
         let directory = temp_dir("broken").join("missing");
         let mut renderer = LegacyGameRenderer {
             session: Some(RenderSession {
                 song: "Test".to_string(),
+                label: "Test".to_string(),
                 directory: directory.clone(),
                 settings: LegacyRenderSettings {
                     enabled: true,
@@ -492,6 +575,7 @@ mod tests {
                     quality: 50,
                 },
                 next_frame: 0,
+                started_at: Instant::now(),
             }),
             failed_song: None,
         };
@@ -514,5 +598,35 @@ mod tests {
         renderer.stop();
         assert!(renderer.failed_song.is_none());
         let _ = fs::remove_dir_all(directory.parent().unwrap_or(&directory));
+    }
+
+    #[test]
+    fn prepare_labeled_keeps_one_session_when_only_the_label_changes() {
+        let settings = LegacyRenderSettings {
+            enabled: true,
+            target_fps: 60,
+            lossless: true,
+            quality: 50,
+        };
+        let mut renderer = LegacyGameRenderer::default();
+        renderer.prepare_labeled("2Hot", "2Hot [Hard]", settings, true);
+        let directory = renderer
+            .session
+            .as_ref()
+            .map(|session| session.directory.clone())
+            .expect("session starts");
+        // A new difficulty label must not restart the capture mid-song.
+        renderer.prepare_labeled("2Hot", "2Hot [Easy]", settings, true);
+        assert_eq!(
+            renderer
+                .session
+                .as_ref()
+                .map(|session| session.directory.clone()),
+            Some(directory.clone())
+        );
+        let summary = renderer.finish().expect("render summary");
+        assert_eq!(summary.song, "2Hot [Hard]");
+        assert_eq!(summary.directory, directory);
+        let _ = fs::remove_dir_all(&directory);
     }
 }

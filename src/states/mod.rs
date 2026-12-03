@@ -14,4 +14,5 @@ pub mod online;
 pub mod options;
 pub mod pause_menu;
 pub mod play_state;
+pub mod rendering_done;
 pub mod results;

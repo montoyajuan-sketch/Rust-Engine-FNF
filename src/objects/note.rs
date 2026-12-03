@@ -383,6 +383,7 @@ impl Note {
         songPosition: f32,
         strumY: f32,
         sideAlpha: f32,
+        tint: Color,
     ) {
         let alpha = (if self.tooLate {
             self.alpha.min(0.3)
@@ -415,6 +416,7 @@ impl Note {
                     stepCrochet,
                     downScroll,
                     alpha,
+                    tint,
                 );
             }
 
@@ -435,6 +437,7 @@ impl Note {
                     alpha,
                     false,
                     0.0,
+                    tint,
                 );
             }
             return;
@@ -455,6 +458,7 @@ impl Note {
                 stepCrochet,
                 downScroll,
                 alpha,
+                tint,
             );
         }
 
@@ -473,6 +477,7 @@ impl Note {
                 alpha,
                 false,
                 0.0,
+                tint,
             );
         }
     }
@@ -561,6 +566,7 @@ fn draw_atlas_sustain_frame(
     down_scroll: bool,
     center_y: f32,
     clip: bool,
+    tint: Color,
 ) {
     let Some(region) = (if clip {
         sustain_clip_region(y, frame.source.h, scale_y, center_y, down_scroll)
@@ -588,7 +594,7 @@ fn draw_atlas_sustain_frame(
         texture,
         draw_x,
         region.destination_y,
-        Color::new(1.0, 1.0, 1.0, alpha),
+        Color::new(tint.r, tint.g, tint.b, tint.a * alpha),
         DrawTextureParams {
             dest_size: Some(vec2(
                 frame.source.w * PSYCH_NOTE_SCALE,
@@ -616,6 +622,7 @@ fn draw_sustain_atlas(
     step_crochet: f32,
     down_scroll: bool,
     alpha: f32,
+    tint: Color,
 ) {
     let color = LANE_COLORS[lane];
     let Some(piece) = atlas.frame(&format!("{color} hold piece"), 0) else {
@@ -673,6 +680,7 @@ fn draw_sustain_atlas(
             down_scroll,
             center_y,
             was_reached,
+            tint,
         );
     }
 }
@@ -691,6 +699,7 @@ fn draw_pixel_sustain(
     step_crochet: f32,
     down_scroll: bool,
     alpha: f32,
+    tint: Color,
 ) {
     // Psych uses NOTE_assetsENDS for BOTH sustain body and cap:
     // row 0 contains hold pieces, row 1 contains hold ends.
@@ -758,7 +767,7 @@ fn draw_pixel_sustain(
             texture,
             dest_x,
             region.destination_y,
-            Color::new(1.0, 1.0, 1.0, alpha * 0.6),
+            Color::new(tint.r, tint.g, tint.b, tint.a * alpha * 0.6),
             DrawTextureParams {
                 dest_size: Some(vec2(dest_width, dest_height)),
                 source: Some(source),
@@ -782,6 +791,7 @@ fn draw_pixel_grid_frame(
     alpha: f32,
     flip_y: bool,
     angle: f32,
+    tint: Color,
 ) {
     let frame_width = texture.width() / columns as f32;
     let frame_height = texture.height() / rows as f32;
@@ -799,7 +809,7 @@ fn draw_pixel_grid_frame(
         texture,
         x,
         y,
-        Color::new(1.0, 1.0, 1.0, alpha),
+        Color::new(tint.r, tint.g, tint.b, tint.a * alpha),
         DrawTextureParams {
             dest_size: Some(vec2(width, height)),
             source: Some(source),
@@ -823,6 +833,7 @@ fn draw_atlas_frame(
     alpha: f32,
     flip_y: bool,
     angle: f32,
+    tint: Color,
 ) {
     let logical_width = frame.frame_width.max(frame.source.w);
     let logical_height = frame.frame_height.max(frame.source.h);
@@ -839,7 +850,7 @@ fn draw_atlas_frame(
         texture,
         x,
         y,
-        Color::new(1.0, 1.0, 1.0, alpha),
+        Color::new(tint.r, tint.g, tint.b, tint.a * alpha),
         DrawTextureParams {
             dest_size: Some(vec2(frame.source.w * scale_x, frame.source.h * scale_y)),
             source: Some(frame.source),
@@ -1039,6 +1050,7 @@ impl StrumNote {
                 self.alpha,
                 false,
                 self.angle,
+                crate::objects::note_color::white(),
             );
             return;
         }
@@ -1072,6 +1084,7 @@ impl StrumNote {
             self.alpha,
             false,
             self.angle,
+            crate::objects::note_color::white(),
         );
     }
 }
