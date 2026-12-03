@@ -205,6 +205,10 @@ enum TimelineElement {
 #[derive(Clone, Debug)]
 struct ParsedFlxAnimate {
     root: Timeline,
+    /// Symbol name of the root `AN` timeline. Adobe Animate exports expose the
+    /// root as a symbol too, so `addBySymbol` can target it even when it is not
+    /// duplicated inside `SD.S`.
+    root_symbol: String,
     symbols: HashMap<String, Timeline>,
     sprites: HashMap<String, AtlasSprite>,
     stage_instance: Option<Value>,
@@ -402,11 +406,21 @@ impl FlxAnimateAtlas {
     }
 
     fn symbol_timeline(&self, symbol: &str) -> Option<&Timeline> {
-        self.data
+        let symbol = symbol.trim();
+        if let Some(timeline) = self
+            .data
             .symbols
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(symbol.trim()))
+            .find(|(name, _)| name.eq_ignore_ascii_case(symbol))
             .map(|(_, timeline)| timeline)
+        {
+            return Some(timeline);
+        }
+        // Adobe Animate stores the root animation in `AN`, not in `SD.S`.
+        // Psych's symbol dictionary still makes that root symbol available to
+        // `addBySymbol`, which real mods use for cutscene timelines.
+        (!self.data.root_symbol.is_empty() && self.data.root_symbol.eq_ignore_ascii_case(symbol))
+            .then_some(&self.data.root)
     }
 
     /// Draws a full library symbol timeline at an arbitrary transform. Lua
@@ -466,7 +480,7 @@ impl FlxAnimateAtlas {
         if depth >= 32 || !stack.insert(name.to_string()) {
             return;
         }
-        if let Some(timeline) = self.data.symbols.get(name) {
+        if let Some(timeline) = self.symbol_timeline(name) {
             let frame = frame.min(timeline.frame_count.saturating_sub(1));
             self.draw_timeline(timeline, frame, transform, tint, flip_x, stack, depth);
         }
@@ -928,6 +942,7 @@ fn parse_export_many(animation: &Value, spritemaps: &[Value]) -> Option<ParsedFl
 
     Some(ParsedFlxAnimate {
         root,
+        root_symbol: animation["AN"]["SN"].as_str().unwrap_or("").to_string(),
         symbols,
         sprites,
         stage_instance,
@@ -1207,8 +1222,8 @@ mod tests {
     use serde_json::Value;
 
     use super::{
-        Affine2, AtlasSprite, Keyframe, LoopMode, ParsedFlxAnimate, SymbolKind, Timeline,
-        TimelineElement, TimelineLayer, graphic_local_frame, instance_frame,
+        Affine2, AtlasSprite, FlxAnimateAtlas, Keyframe, LoopMode, ParsedFlxAnimate, SymbolKind,
+        Timeline, TimelineElement, TimelineLayer, graphic_local_frame, instance_frame,
         movie_clip_instance_start, movie_clip_local_frame, parse_export, parse_export_many,
         parse_timeline,
     };
@@ -1431,6 +1446,34 @@ mod tests {
             Affine2::from_instance(parsed.stage_instance.as_ref().unwrap()).tx,
             12.0
         );
+    }
+
+    #[test]
+    fn root_animation_is_available_as_a_symbol() {
+        let animation = serde_json::json!({
+            "AN": {
+                "SN": "cutsceneMain",
+                "TL": {"L": [{"FR": [{"I": 0, "DU": 3, "E": []}]}]}
+            },
+            "SD": {"S": [{
+                "SN": "child",
+                "TL": {"L": [{"FR": [{"I": 0, "DU": 1, "E": []}]}]}
+            }]},
+            "MD": {"FRT": 24}
+        });
+        let spritemap = serde_json::json!({
+            "ATLAS": {"SPRITES": [{"SPRITE": {"name": "first", "x": 0, "y": 0, "w": 4, "h": 4}}]}
+        });
+        let data = parse_export(&animation, &spritemap).expect("export should parse");
+        let atlas = FlxAnimateAtlas {
+            textures: Vec::new(),
+            data,
+        };
+
+        assert_eq!(atlas.symbol_frame_count("cutsceneMain"), Some(3));
+        assert_eq!(atlas.symbol_frame_count("CUTSCENEMAIN"), Some(3));
+        assert_eq!(atlas.symbol_frame_count("child"), Some(1));
+        assert_eq!(atlas.symbol_frame_count("missing"), None);
     }
 
     #[test]

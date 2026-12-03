@@ -9,9 +9,11 @@ use crate::backend::script_runtime::{ScriptManager, ScriptValue};
 use crate::objects::NoteAtlas;
 use crate::objects::flx_animate::FlxAnimateAtlas;
 use crate::objects::note_atlas::AtlasFrame;
+use image::io::Reader as ImageReader;
 use macroquad::prelude::*;
 use mlua::{Lua, Value, Variadic};
 use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
@@ -2183,8 +2185,15 @@ fn sprite_image_dimensions(image: Option<&str>) -> (f32, f32) {
     let Ok(bytes) = mod_support::read_asset_bytes(&logical_path) else {
         return (1.0, 1.0);
     };
-    Image::from_file_with_format(&bytes, None)
-        .map(|image| (image.width as f32, image.height as f32))
+    // Script callbacks create many sprites in one frame. Reading the PNG/JPEG
+    // header avoids a full decode that would otherwise count against Psych's
+    // synchronous Lua execution budget.
+    let Ok(reader) = ImageReader::new(Cursor::new(&bytes)).with_guessed_format() else {
+        return (1.0, 1.0);
+    };
+    reader
+        .into_dimensions()
+        .map(|(width, height)| (width as f32, height as f32))
         .unwrap_or((1.0, 1.0))
 }
 

@@ -61,12 +61,7 @@ impl LuaPropertyBridge {
                 let state = get_shared.lock().map_err(|_| {
                     mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
                 })?;
-                let value = state
-                    .properties
-                    .get(&path)
-                    .or_else(|| state.lua_sprite_properties.get(&path))
-                    .cloned()
-                    .unwrap_or(ScriptValue::Nil);
+                let value = read_state_value_owned(&state, &path).unwrap_or(ScriptValue::Nil);
                 value.into_lua_value(lua)
             })?;
             lua.globals().set("getProperty", get_property)?;
@@ -84,9 +79,7 @@ impl LuaPropertyBridge {
                         return Ok(Value::Nil);
                     }
                     let path = format!("{tag}.{variable}");
-                    let value = read_state_value(&state, &path)
-                        .cloned()
-                        .unwrap_or(ScriptValue::Nil);
+                    let value = read_state_value_owned(&state, &path).unwrap_or(ScriptValue::Nil);
                     value.into_lua_value(lua)
                 })?,
             )?;
@@ -710,6 +703,51 @@ impl LuaPropertyBridge {
         }
     }
 
+    /// Creates the immediately readable properties of a pending Lua text.
+    /// `makeLuaText` queues the real object until the callback returns, but
+    /// scripts often read its width in the same callback (for example to align a
+    /// skip label before its first frame).
+    pub fn seed_lua_text(&self, tag: &str, text: &str, x: f32, y: f32, width: f32) {
+        if let Ok(mut state) = self.state.lock() {
+            for (property, value) in [
+                ("x", ScriptValue::Number(x as f64)),
+                ("y", ScriptValue::Number(y as f64)),
+                ("width", ScriptValue::Number(width.max(0.0) as f64)),
+                ("height", ScriptValue::Number(0.0)),
+                ("alpha", ScriptValue::Number(1.0)),
+                ("visible", ScriptValue::Boolean(true)),
+                ("size", ScriptValue::Integer(16)),
+                ("text", ScriptValue::String(text.to_string())),
+            ] {
+                state.properties.insert(format!("{tag}.{property}"), value);
+            }
+        }
+    }
+
+    pub fn set_lua_text_width(&self, tag: &str, width: f32) {
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .properties
+                .insert(format!("{tag}.width"), ScriptValue::Number(width as f64));
+        }
+    }
+
+    pub fn set_lua_text_string(&self, tag: &str, text: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .properties
+                .insert(format!("{tag}.text"), ScriptValue::String(text.to_string()));
+        }
+    }
+
+    pub fn set_lua_text_size(&self, tag: &str, size: i64) {
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .properties
+                .insert(format!("{tag}.size"), ScriptValue::Integer(size));
+        }
+    }
+
     /// Mirrors an immediate Lua-side property mutation until its queued command
     /// is applied to the real sprite after the callback finishes.
     pub fn set_lua_sprite_property(&self, tag: &str, property: &str, value: ScriptValue) {
@@ -997,6 +1035,21 @@ fn read_state_value<'a>(state: &'a LuaPropertyBridgeState, path: &str) -> Option
         .or_else(|| state.lua_sprite_properties.get(path))
 }
 
+/// Reads a property for `getProperty`, deriving FlxSprite width/height from
+/// the cached frame size and current scale. Newly created Lua sprites only
+/// have their dimensions cached during the callback that creates them, so the
+/// generic snapshot alone would return nil until the next frame.
+fn read_state_value_owned(state: &LuaPropertyBridgeState, path: &str) -> Option<ScriptValue> {
+    if let Some(value) = read_state_value(state, path) {
+        return Some(value.clone());
+    }
+    let (variable, property) = path.rsplit_once('.')?;
+    if matches!(property, "width" | "height") {
+        return object_numeric_value(state, variable, property).map(ScriptValue::Number);
+    }
+    None
+}
+
 fn script_numeric(value: &ScriptValue) -> Option<f64> {
     match value {
         ScriptValue::Integer(value) => Some(*value as f64),
@@ -1238,6 +1291,7 @@ fn normalize_group_name(group: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::lua_text::LuaTextApi;
     use crate::backend::script_runtime::ScriptRuntimeConfig;
     use std::fs;
     use std::path::PathBuf;
@@ -1508,6 +1562,11 @@ mod tests {
                 active_default = getProperty('sprite.active')
                 setProperty('sprite.active', false)
                 active_set = getProperty('sprite.active')
+                sprite_width = getProperty('sprite.width')
+                sprite_height = getProperty('sprite.height')
+                setProperty('sprite.scale.x', 2)
+                sprite_width_scaled = getProperty('sprite.width')
+                deprecated_width = getPropertyLuaSprite('sprite', 'width')
             "#,
         )
         .unwrap();
@@ -1540,6 +1599,10 @@ mod tests {
             ("missing", 0.0),
             ("deprecated_x", 120.0),
             ("deprecated_after", 140.0),
+            ("sprite_width", 40.0),
+            ("sprite_height", 40.0),
+            ("sprite_width_scaled", 80.0),
+            ("deprecated_width", 80.0),
         ] {
             let value = script.get_global(name).unwrap();
             let actual = match value {
@@ -1797,5 +1860,48 @@ mod tests {
         ] {
             assert!(has_write(path), "missing queued write for {path}");
         }
+    }
+
+    #[test]
+    fn pending_lua_text_properties_are_readable_in_the_same_callback() {
+        let directory = TestDirectory::new();
+        let script_path = directory.0.join("pending_text.lua");
+        fs::write(
+            &script_path,
+            r#"
+                makeLuaText('skip', 'skip', 0, 10, 20)
+                immediate_width = getProperty('skip.width')
+                immediate_x = getProperty('skip.x')
+                setTextWidth('skip', 240)
+                updated_width = getProperty('skip.width')
+                setTextString('skip', 'go')
+                updated_text = getProperty('skip.text')
+            "#,
+        )
+        .unwrap();
+
+        let bridge = LuaPropertyBridge::default();
+        let mut manager = ScriptManager::new(ScriptRuntimeConfig::default());
+        bridge.register_api(&mut manager);
+        LuaTextApi::default().register_api_with_property_bridge(&mut manager, bridge.clone());
+        manager.load_script(&script_path).unwrap();
+
+        let script = &manager.scripts()[0];
+        assert_eq!(
+            script.get_global("immediate_width").unwrap(),
+            ScriptValue::Integer(0)
+        );
+        assert_eq!(
+            script.get_global("immediate_x").unwrap(),
+            ScriptValue::Integer(10)
+        );
+        assert_eq!(
+            script.get_global("updated_width").unwrap(),
+            ScriptValue::Integer(240)
+        );
+        assert_eq!(
+            script.get_global("updated_text").unwrap(),
+            ScriptValue::String("go".to_string())
+        );
     }
 }

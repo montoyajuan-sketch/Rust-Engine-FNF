@@ -2342,7 +2342,10 @@ impl PlayState {
             state.scriptBridge.clone(),
         );
         let text_api = state.scriptTextApi.clone();
-        text_api.register_api(&mut state.scriptManager);
+        text_api.register_api_with_property_bridge(
+            &mut state.scriptManager,
+            state.scriptBridge.clone(),
+        );
         let scheduler_api = state.scriptSchedulerApi.clone();
         scheduler_api.register_api(&mut state.scriptManager);
         let event_api = state.scriptEventApi.clone();
@@ -4228,7 +4231,7 @@ impl PlayState {
         );
 
         for text in &self.luaTexts {
-            for property in ["x", "y", "alpha", "size", "width"] {
+            for property in ["x", "y", "alpha", "size", "width", "height"] {
                 if let Some(value) = text.get_property(property) {
                     properties.insert(
                         format!("{}.{}", text.tag, property),
@@ -4236,6 +4239,14 @@ impl PlayState {
                     );
                 }
             }
+            properties.insert(
+                format!("{}.text", text.tag),
+                ScriptValue::String(text.text.clone()),
+            );
+            properties.insert(
+                format!("{}.visible", text.tag),
+                ScriptValue::Boolean(text.visible),
+            );
         }
 
         for sprite in &self.luaSprites {

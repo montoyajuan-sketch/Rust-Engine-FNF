@@ -1,5 +1,6 @@
 //! Psych-compatible Lua text objects rendered through the HUD pass.
 
+use crate::backend::lua_property_bridge::LuaPropertyBridge;
 use macroquad::prelude::*;
 use mlua::{Lua, Value, Variadic};
 use std::collections::HashMap;
@@ -80,11 +81,30 @@ pub struct LuaTextApi {
 
 impl LuaTextApi {
     pub fn register_api(&self, manager: &mut crate::backend::script_runtime::ScriptManager) {
+        self.register_api_inner(manager, None);
+    }
+
+    /// Registers the text API and mirrors creation/update values into the
+    /// property bridge so `getProperty` can read a pending text immediately.
+    pub fn register_api_with_property_bridge(
+        &self,
+        manager: &mut crate::backend::script_runtime::ScriptManager,
+        bridge: LuaPropertyBridge,
+    ) {
+        self.register_api_inner(manager, Some(bridge));
+    }
+
+    fn register_api_inner(
+        &self,
+        manager: &mut crate::backend::script_runtime::ScriptManager,
+        property_bridge: Option<LuaPropertyBridge>,
+    ) {
         let shared_commands = Arc::clone(&self.commands);
         let shared_snapshots = Arc::clone(&self.snapshots);
         manager.register_api(move |lua: &Lua| {
             let commands = Arc::clone(&shared_commands);
             let snapshots = Arc::clone(&shared_snapshots);
+            let make_bridge = property_bridge.clone();
             lua.globals().set(
                 "makeLuaText",
                 lua.create_function(move |_lua, args: Variadic<Value>| {
@@ -99,6 +119,9 @@ impl LuaTextApi {
                     let width = number_arg(&args, 2).unwrap_or(0.0).clamp(0.0, 4096.0);
                     let x = number_arg(&args, 3).unwrap_or(0.0);
                     let y = number_arg(&args, 4).unwrap_or(0.0);
+                    if let Some(bridge) = make_bridge.as_ref() {
+                        bridge.seed_lua_text(&tag, &text, x, y, width);
+                    }
                     if let Ok(mut cache) = snapshots.lock() {
                         cache.insert(
                             tag.clone(),
@@ -159,6 +182,7 @@ impl LuaTextApi {
 
             let commands = Arc::clone(&shared_commands);
             let snapshots = Arc::clone(&shared_snapshots);
+            let set_string_bridge = property_bridge.clone();
             lua.globals().set(
                 "setTextString",
                 lua.create_function(move |_lua, (tag, value): (String, Value)| {
@@ -174,6 +198,9 @@ impl LuaTextApi {
                     if let Ok(mut cache) = snapshots.lock() {
                         cache.entry(tag.clone()).or_default().text = value.clone();
                     }
+                    if let Some(bridge) = set_string_bridge.as_ref() {
+                        bridge.set_lua_text_string(&tag, &value);
+                    }
                     push(&commands, LuaTextCommand::SetString { tag, value });
                     Ok(true)
                 })?,
@@ -181,6 +208,7 @@ impl LuaTextApi {
 
             let commands = Arc::clone(&shared_commands);
             let snapshots = Arc::clone(&shared_snapshots);
+            let set_size_bridge = property_bridge.clone();
             lua.globals().set(
                 "setTextSize",
                 lua.create_function(move |_lua, (tag, value): (String, i64)| {
@@ -189,6 +217,9 @@ impl LuaTextApi {
                     if let Ok(mut cache) = snapshots.lock() {
                         cache.entry(tag.clone()).or_default().size = value as i64;
                     }
+                    if let Some(bridge) = set_size_bridge.as_ref() {
+                        bridge.set_lua_text_size(&tag, value as i64);
+                    }
                     push(&commands, LuaTextCommand::SetSize { tag, value });
                     Ok(true)
                 })?,
@@ -196,6 +227,7 @@ impl LuaTextApi {
 
             let commands = Arc::clone(&shared_commands);
             let snapshots = Arc::clone(&shared_snapshots);
+            let set_width_bridge = property_bridge.clone();
             lua.globals().set(
                 "setTextWidth",
                 lua.create_function(move |_lua, (tag, value): (String, f32)| {
@@ -203,6 +235,9 @@ impl LuaTextApi {
                     let value = finite_nonnegative(value, 4096.0);
                     if let Ok(mut cache) = snapshots.lock() {
                         cache.entry(tag.clone()).or_default().width = value as f64;
+                    }
+                    if let Some(bridge) = set_width_bridge.as_ref() {
+                        bridge.set_lua_text_width(&tag, value);
                     }
                     push(&commands, LuaTextCommand::SetWidth { tag, value });
                     Ok(true)
@@ -685,6 +720,7 @@ impl LuaText {
             "color.b" => Some(self.color.b),
             "size" => Some(self.size as f32),
             "width" | "fieldWidth" => Some(self.width),
+            "height" => Some(self.height),
             _ => None,
         }
     }
