@@ -1,7 +1,9 @@
 //! Psych-style script management: running scripts, cross-script calls and
 //! shared variables. Loading and removing files is deferred to the state so
 //! the VM list is never mutated in the middle of callback dispatch.
-use crate::backend::script_runtime::{ScriptManager, ScriptRegistry, ScriptValue};
+use crate::backend::script_runtime::{
+    FUNCTION_CONTINUE, ScriptManager, ScriptRegistry, ScriptValue,
+};
 use mlua::{Lua, Value, Variadic};
 use std::sync::{Arc, Mutex};
 
@@ -116,6 +118,62 @@ fn install_script_api(
             }
         })?,
     )?;
+
+    for name in ["callOnScripts", "callOnLuas"] {
+        let call_registry = registry.clone();
+        lua.globals().set(
+            name,
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let Some(function) = string_arg(&args, 0) else {
+                    return Ok(Value::Nil);
+                };
+                let mut values = Vec::new();
+                if let Some(Value::Table(table)) = args.get(1) {
+                    for value in table.clone().sequence_values::<Value>() {
+                        if let Ok(value) = value {
+                            values.push(ScriptValue::from_lua_value(value));
+                        }
+                    }
+                }
+                let ignore_stops = boolean_arg(&args, 2).unwrap_or(false);
+                let ignore_self = boolean_arg(&args, 3).unwrap_or(true);
+                let current = current_script_name(lua);
+                let mut exclusions = Vec::new();
+                if let Some(Value::Table(table)) = args.get(4) {
+                    for value in table.clone().sequence_values::<String>() {
+                        if let Ok(value) = value {
+                            exclusions.push(value);
+                        }
+                    }
+                }
+                if ignore_self
+                    && let Some(current) = current.as_deref()
+                    && !exclusions.iter().any(|excluded| excluded == current)
+                {
+                    exclusions.push(current.to_string());
+                }
+                let mut exclude_values = vec![ScriptValue::String(FUNCTION_CONTINUE.to_string())];
+                if let Some(Value::Table(table)) = args.get(5) {
+                    for value in table.clone().sequence_values::<Value>() {
+                        if let Ok(value) = value {
+                            exclude_values.push(ScriptValue::from_lua_value(value));
+                        }
+                    }
+                }
+                call_registry
+                    .call_on_all(
+                        lua,
+                        current.as_deref(),
+                        &function,
+                        &values,
+                        ignore_stops,
+                        &exclusions,
+                        &exclude_values,
+                    )
+                    .into_lua_value(lua)
+            })?,
+        )?;
+    }
 
     let set_var_registry = registry.clone();
     lua.globals().set(
@@ -377,6 +435,97 @@ end
         assert_eq!(
             manager.call_all("manage", &[], false).return_value,
             ScriptValue::Boolean(false)
+        );
+    }
+
+    #[test]
+    fn call_on_scripts_invokes_peers_and_respects_psych_stops() {
+        let directory = TestDirectory::new();
+        let first = directory.write(
+            "first.lua",
+            r#"
+function label()
+  return 'first'
+end
+function relay(value)
+  setVar('relay', tostring(getVar('relay')) .. 'A' .. tostring(value))
+  return value + 1
+end
+function stopper()
+  setVar('stopped', 'first')
+  return Function_StopLua
+end
+"#,
+        );
+        let second = directory.write(
+            "second.lua",
+            r#"
+function label()
+  return 'second'
+end
+function relay(value)
+  setVar('relay', tostring(getVar('relay')) .. 'B' .. tostring(value))
+  return value + 2
+end
+function stopper()
+  setVar('stopped', 'second')
+end
+"#,
+        );
+        let third = directory.write(
+            "third.lua",
+            r#"
+function run()
+  setVar('relay', '')
+  local result = callOnScripts('relay', {10})
+  return result .. '|' .. getVar('relay')
+end
+function run_missing()
+  return callOnScripts('missingFunction') == Function_Continue
+end
+function run_excluding_first()
+  return callOnScripts('label', {}, false, true, {'first'})
+end
+function run_stop(ignore)
+  setVar('stopped', '')
+  local result = callOnScripts('stopper', {}, ignore)
+  return tostring(result == Function_StopLua) .. '|' .. getVar('stopped')
+end
+"#,
+        );
+
+        let mut manager = ScriptManager::default();
+        let api = LuaScriptApi::new(manager.registry());
+        api.register_api(&mut manager);
+        for path in [&first, &second, &third] {
+            assert!(manager.load_script(path).expect("load script"));
+        }
+
+        assert_eq!(
+            manager.call_all("run", &[], false).return_value,
+            ScriptValue::String("12|A10B10".to_string())
+        );
+        assert_eq!(
+            manager.call_all("run_missing", &[], false).return_value,
+            ScriptValue::Boolean(true)
+        );
+        assert_eq!(
+            manager
+                .call_all("run_excluding_first", &[], false)
+                .return_value,
+            ScriptValue::String("second".to_string())
+        );
+        assert_eq!(
+            manager
+                .call_all("run_stop", &[ScriptValue::Boolean(false)], false)
+                .return_value,
+            ScriptValue::String("true|first".to_string())
+        );
+        assert_eq!(
+            manager
+                .call_all("run_stop", &[ScriptValue::Boolean(true)], false)
+                .return_value,
+            ScriptValue::String("true|second".to_string())
         );
     }
 }

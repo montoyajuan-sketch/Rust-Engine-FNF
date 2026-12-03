@@ -243,15 +243,16 @@ struct ScriptRegistryInner {
 struct RegisteredScript {
     name: String,
     lua: Lua,
+    closed: Arc<AtomicBool>,
 }
 
 impl ScriptRegistry {
-    fn add_script(&self, name: String, lua: Lua) {
+    fn add_script(&self, name: String, lua: Lua, closed: Arc<AtomicBool>) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
         inner.scripts.retain(|script| script.name != name);
-        inner.scripts.push(RegisteredScript { name, lua });
+        inner.scripts.push(RegisteredScript { name, lua, closed });
     }
 
     fn remove_script(&self, name: &str) {
@@ -373,6 +374,56 @@ impl ScriptRegistry {
             &target_lua
         };
         call_registered_function(lua, function, args)
+    }
+
+    /// Psych `callOnLuas`/`callOnScripts`: invokes a global on every running
+    /// script except exclusions. StopLua/StopAll abort unless ignored, and the
+    /// last meaningful return value wins. Defaults to Function_Continue.
+    pub fn call_on_all(
+        &self,
+        caller: &Lua,
+        current_name: Option<&str>,
+        function: &str,
+        args: &[ScriptValue],
+        ignore_stops: bool,
+        exclusions: &[String],
+        exclude_values: &[ScriptValue],
+    ) -> ScriptValue {
+        let scripts = self
+            .inner
+            .lock()
+            .map(|inner| inner.scripts.clone())
+            .unwrap_or_default();
+        let exclusions = exclusions
+            .iter()
+            .map(|excluded| {
+                self.resolve(excluded)
+                    .unwrap_or_else(|| excluded.to_ascii_lowercase())
+            })
+            .collect::<Vec<_>>();
+        let mut return_value = ScriptValue::String(FUNCTION_CONTINUE.to_string());
+        for script in scripts {
+            if script.closed.load(Ordering::Relaxed)
+                || exclusions.iter().any(|excluded| excluded == &script.name)
+            {
+                continue;
+            }
+            let lua = if current_name == Some(script.name.as_str()) {
+                caller
+            } else {
+                &script.lua
+            };
+            let Some(value) = call_registered_function(lua, function, args) else {
+                continue;
+            };
+            if value.is_stop_lua() && !exclude_values.contains(&value) && !ignore_stops {
+                return value;
+            }
+            if !matches!(value, ScriptValue::Nil) && !exclude_values.contains(&value) {
+                return_value = value;
+            }
+        }
+        return_value
     }
 }
 
@@ -807,8 +858,11 @@ impl ScriptManager {
 
         {
             let script = self.scripts.last().expect("script was just inserted");
-            self.registry
-                .add_script(script.script_name().to_string(), script.lua_handle());
+            self.registry.add_script(
+                script.script_name().to_string(),
+                script.lua_handle(),
+                Arc::clone(&script.closed),
+            );
         }
 
         if let Err(error) = self
