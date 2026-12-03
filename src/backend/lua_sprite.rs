@@ -1540,13 +1540,20 @@ impl LuaSprite {
             .unwrap_or((1.0, 1.0))
     }
 
-    pub fn draw(&self, camera: Option<&crate::objects::GameCamera>) {
+    pub fn draw(
+        &self,
+        camera: Option<&crate::objects::GameCamera>,
+        material: Option<&macroquad::material::Material>,
+    ) {
         if !self.visible || self.alpha <= 0.0 || !self.added {
             return;
         }
         let blend_ready = gl_use_blend_mode(&self.blend_mode);
         if !blend_ready {
             gl_use_default_material();
+        }
+        if let Some(material) = material {
+            gl_use_material(material);
         }
         let tint = Color::new(
             self.color.r,

@@ -29,6 +29,7 @@ use crate::backend::lua_scheduler::{
     LuaSchedulerApi, LuaSchedulerCommand, LuaTimer, LuaTween, LuaTweenProperty,
 };
 use crate::backend::lua_scripts::{LuaScriptApi, LuaScriptCommand};
+use crate::backend::lua_shaders::{self, LuaShaderApi, LuaShaderCommand};
 use crate::backend::lua_sprite::{LuaSprite, LuaSpriteApi, LuaSpriteCommand};
 use crate::backend::lua_substate::{LuaSubstateApi, LuaSubstateCommand};
 use crate::backend::lua_text::{LuaText, LuaTextApi, LuaTextCommand};
@@ -211,7 +212,36 @@ void main() {
 }
 "#;
 
+const LUA_SPRITE_VERTEX_SHADER: &str = r#"#version 100
+attribute vec3 position;
+attribute vec2 texcoord;
+attribute vec4 color0;
+varying lowp vec2 vTexCoord;
+varying lowp vec4 vColor;
+uniform mat4 Model;
+uniform mat4 Projection;
+void main() {
+    gl_Position = Projection * Model * vec4(position, 1.0);
+    vTexCoord = texcoord;
+    vColor = color0 / 255.0;
+}
+"#;
+
+fn is_shader_input_uniform(trimmed: &str) -> bool {
+    if !trimmed.starts_with("uniform ") {
+        return false;
+    }
+    let declaration = trimmed.trim_end_matches(';').trim();
+    [" bitmap", " iChannel0", " Texture", " openfl_Alphav"]
+        .iter()
+        .any(|name| declaration.ends_with(name))
+}
+
 fn translate_psych_shader_source(source: &str) -> String {
+    translate_psych_shader_source_for(source, false)
+}
+
+fn translate_psych_shader_source_for(source: &str, sprite: bool) -> String {
     let declares_uniform = |name: &str| {
         source.lines().any(|line| {
             let line = line.trim();
@@ -223,9 +253,12 @@ fn translate_psych_shader_source(source: &str) -> String {
                     .is_some_and(|declared| declared == name)
         })
     };
-    let mut fragment = String::from(
-        "#version 100\nprecision lowp float;\nvarying lowp vec2 vTexCoord;\nuniform sampler2D Texture;\n",
-    );
+    let mut fragment =
+        String::from("#version 100\nprecision lowp float;\nvarying lowp vec2 vTexCoord;\n");
+    if sprite {
+        fragment.push_str("varying lowp vec4 vColor;\n");
+    }
+    fragment.push_str("uniform sampler2D Texture;\n");
     if !declares_uniform("iTime") {
         fragment.push_str("uniform float iTime;\n");
     }
@@ -265,6 +298,7 @@ fn translate_psych_shader_source(source: &str) -> String {
             || trimmed == "vec2 iResolution = openfl_TextureSize;"
             || trimmed.starts_with("vec2 fragCoord = openfl_TextureCoordv")
             || trimmed.starts_with("vec2 uv = openfl_TextureCoordv")
+            || is_shader_input_uniform(trimmed)
         {
             continue;
         }
@@ -272,6 +306,11 @@ fn translate_psych_shader_source(source: &str) -> String {
         let mut line = line.to_string();
         line = line.replace("openfl_TextureCoordv", "vTexCoord");
         line = line.replace("openfl_TextureSize", "iResolution");
+        if sprite {
+            line = line.replace("openfl_Alphav", "vColor.a");
+        } else {
+            line = line.replace("openfl_Alphav", "1.0");
+        }
         line = line.replace("flixel_texture2D", "texture2D");
         // GLSL ES 1.00 uses texture2D(), while several Psych shaders call
         // texture() through their original OpenFL macro alias.
@@ -291,7 +330,11 @@ fn translate_psych_shader_source(source: &str) -> String {
         // keeps the alpha mask of its input texture, even when the original
         // shader writes a constant alpha such as vec4(color, 1.0).
         if in_entry_function && entry_brace_depth + brace_delta <= 0 {
-            fragment.push_str("    gl_FragColor.a = texture2D(Texture, vTexCoord).a;\n");
+            if sprite {
+                fragment.push_str("    gl_FragColor *= vColor;\n");
+            } else {
+                fragment.push_str("    gl_FragColor.a = texture2D(Texture, vTexCoord).a;\n");
+            }
         }
 
         fragment.push_str(&line);
@@ -1477,9 +1520,16 @@ pub struct PlayState {
     scriptTextApi: LuaTextApi,
     luaTexts: Vec<LuaText>,
     scriptRustApi: LuaRustApi,
+    scriptShaderApi: LuaShaderApi,
     luaRustCameras: HashMap<String, LuaRustCamera>,
     luaCameraShaders: HashMap<String, Vec<String>>,
     luaShaderMaterials: HashMap<String, Material>,
+    /// Per-sprite runtime shader materials, keyed by the Psych object tag.
+    luaSpriteShaderMaterials: HashMap<String, Material>,
+    /// Translated fragment sources cached by shader name (material params need 'static).
+    luaSpriteShaderSources: HashMap<String, &'static str>,
+    /// `setShaderSampler2D` textures keyed by (object tag, uniform name).
+    luaSpriteShaderTextures: HashMap<(String, String), Texture2D>,
     luaShaderUniforms: HashMap<(String, String), f32>,
     luaResizeFixEnabled: bool,
     /// Ordered HUD sprite layers requested by runRustCode.
@@ -1937,9 +1987,13 @@ impl PlayState {
             scriptTextApi: LuaTextApi::default(),
             luaTexts: Vec::new(),
             scriptRustApi: LuaRustApi::default(),
+            scriptShaderApi: LuaShaderApi::default(),
             luaRustCameras: HashMap::new(),
             luaCameraShaders: HashMap::new(),
             luaShaderMaterials: HashMap::new(),
+            luaSpriteShaderMaterials: HashMap::new(),
+            luaSpriteShaderSources: HashMap::new(),
+            luaSpriteShaderTextures: HashMap::new(),
             luaShaderUniforms: HashMap::new(),
             luaResizeFixEnabled: false,
             luaHudAfterHealthBar: Vec::new(),
@@ -2080,6 +2134,11 @@ impl PlayState {
         video_api.register_api(&mut state.scriptManager);
         let rust_api = state.scriptRustApi.clone();
         rust_api.register_api(&mut state.scriptManager);
+        state
+            .scriptShaderApi
+            .set_shaders_enabled(state.ClientPrefs.data.shaders);
+        let shader_api = state.scriptShaderApi.clone();
+        shader_api.register_api(&mut state.scriptManager);
         lua_utilities::register_api(&mut state.scriptManager);
         LuaSaveApi::default().register_api(&mut state.scriptManager);
         let input_api = state.scriptInputApi.clone();
@@ -3338,7 +3397,8 @@ impl PlayState {
                 substate.display_order.iter().any(|tag| tag == &sprite.tag)
             });
             if camera && sprite.in_front == in_front && !in_custom_substate {
-                sprite.draw(Some(&self.camera));
+                let material = self.sprite_shader_material(&sprite.tag, sprite.frame_size());
+                sprite.draw(Some(&self.camera), material.as_ref());
             }
         }
     }
@@ -3346,7 +3406,8 @@ impl PlayState {
     fn draw_lua_hud_ordered(&self, tags: &[String]) {
         for tag in tags {
             if let Some(sprite) = self.luaSprites.iter().find(|sprite| sprite.tag == *tag) {
-                sprite.draw(None);
+                let material = self.sprite_shader_material(&sprite.tag, sprite.frame_size());
+                sprite.draw(None, material.as_ref());
             } else if let Some(text) = self.luaTexts.iter().find(|text| text.tag == *tag) {
                 text.draw(self.selectedFont());
             }
@@ -3368,7 +3429,8 @@ impl PlayState {
                 .any(|tag| tag == &sprite.tag)
                 || self.luaHudBeforeNotes.iter().any(|tag| tag == &sprite.tag);
             if camera && sprite.in_front == in_front && !in_custom_substate && !ordered {
-                sprite.draw(None);
+                let material = self.sprite_shader_material(&sprite.tag, sprite.frame_size());
+                sprite.draw(None, material.as_ref());
             }
         }
     }
@@ -4407,6 +4469,7 @@ impl PlayState {
         };
         self.apply_lua_text_commands();
         self.apply_lua_rust_commands();
+        self.apply_lua_shader_commands();
         self.apply_lua_sprite_commands();
         self.apply_lua_video_commands();
         self.apply_lua_scheduler_commands();
@@ -4629,7 +4692,8 @@ impl PlayState {
         };
         for tag in &substate.display_order {
             if let Some(sprite) = self.luaSprites.iter().find(|sprite| sprite.tag == *tag) {
-                sprite.draw(None);
+                let material = self.sprite_shader_material(&sprite.tag, sprite.frame_size());
+                sprite.draw(None, material.as_ref());
             } else if let Some(text) = self.luaTexts.iter().find(|text| text.tag == *tag) {
                 text.draw(self.selectedFont());
             }
@@ -5690,9 +5754,13 @@ impl PlayState {
         self.scriptTextApi.clear();
         self.luaTexts.clear();
         self.scriptRustApi.clear();
+        self.scriptShaderApi.clear();
         self.luaRustCameras.clear();
         self.luaCameraShaders.clear();
         self.luaShaderMaterials.clear();
+        self.luaSpriteShaderMaterials.clear();
+        self.luaSpriteShaderSources.clear();
+        self.luaSpriteShaderTextures.clear();
         self.luaShaderUniforms.clear();
         self.luaResizeFixEnabled = false;
         self.scriptSchedulerApi.clear();
@@ -6875,6 +6943,8 @@ impl PlayState {
     }
 
     pub fn applyClientPrefs(&mut self) {
+        self.scriptShaderApi
+            .set_shaders_enabled(self.ClientPrefs.data.shaders);
         let old_hits = self
             .ratingsData
             .iter()
@@ -9303,6 +9373,138 @@ impl PlayState {
         }
     }
 
+    /// Translates and caches the fragment source for one Psych shader.
+    /// Material creation needs `&'static str`, so cache the leaked copy by
+    /// shader name instead of leaking again on every setSpriteShader call.
+    fn sprite_shader_fragment(&mut self, shader_name: &str) -> Option<&'static str> {
+        if let Some(source) = self.luaSpriteShaderSources.get(shader_name) {
+            return Some(*source);
+        }
+        let source = lua_shaders::read_fragment_source(shader_name)?;
+        let translated = translate_psych_shader_source_for(&source, true);
+        let leaked: &'static str = Box::leak(translated.into_boxed_str());
+        self.luaSpriteShaderSources
+            .insert(shader_name.to_string(), leaked);
+        Some(leaked)
+    }
+
+    /// Compiles one Psych runtime shader and binds it to a Lua/game object tag.
+    fn load_sprite_shader_material(&mut self, tag: &str, shader_name: &str) {
+        let Some(fragment) = self.sprite_shader_fragment(shader_name) else {
+            eprintln!("Sprite shader not found: assets/shaders/{shader_name}.frag");
+            self.luaSpriteShaderMaterials.remove(tag);
+            return;
+        };
+        let layout = lua_shaders::parse_uniform_layout(fragment);
+        let mut uniforms = vec![
+            UniformDesc::new("iTime", UniformType::Float1),
+            UniformDesc::new("iResolution", UniformType::Float2),
+        ];
+        for descriptor in lua_shaders::uniform_descriptors(&layout) {
+            if !uniforms
+                .iter()
+                .any(|current| current.name == descriptor.name)
+            {
+                uniforms.push(descriptor);
+            }
+        }
+        let textures = lua_shaders::sampler_layout(&layout).to_vec();
+        let material = load_material(
+            ShaderSource::Glsl {
+                vertex: LUA_SPRITE_VERTEX_SHADER,
+                fragment,
+            },
+            MaterialParams {
+                uniforms,
+                textures,
+                ..Default::default()
+            },
+        );
+        match material {
+            Ok(material) => {
+                self.luaSpriteShaderMaterials
+                    .insert(tag.to_string(), material);
+            }
+            Err(error) => {
+                eprintln!("Sprite shader compile error [{shader_name}] on {tag}: {error}");
+                self.luaSpriteShaderMaterials.remove(tag);
+            }
+        }
+    }
+
+    fn apply_lua_shader_commands(&mut self) {
+        for command in self.scriptShaderApi.take_commands() {
+            match command {
+                LuaShaderCommand::Assign { tag, shader } => {
+                    self.load_sprite_shader_material(&tag, &shader);
+                }
+                LuaShaderCommand::Remove { tag } => {
+                    self.luaSpriteShaderMaterials.remove(&tag);
+                    self.luaSpriteShaderTextures
+                        .retain(|(owner, _), _| owner != &tag);
+                }
+                LuaShaderCommand::SetSampler { tag, uniform, path } => {
+                    match lua_shaders::load_shader_texture(&path) {
+                        Ok(texture) => {
+                            self.luaSpriteShaderTextures.insert((tag, uniform), texture);
+                        }
+                        Err(error) => eprintln!("Lua shader sampler error: {error}"),
+                    }
+                }
+                LuaShaderCommand::SetEffectUniform {
+                    tag,
+                    uniform,
+                    value,
+                } => {
+                    self.luaShaderUniforms.insert((tag, uniform), value);
+                }
+            }
+        }
+    }
+
+    /// Prepares a per-object material with its current uniforms and samplers.
+    fn sprite_shader_material(&self, tag: &str, resolution: (f32, f32)) -> Option<Material> {
+        let material = self.luaSpriteShaderMaterials.get(tag)?.clone();
+        let time = if self.songLoaded {
+            (self.songPosition / 1000.0).max(0.0)
+        } else {
+            get_time() as f32
+        };
+        material.set_uniform("iTime", time);
+        material.set_uniform(
+            "iResolution",
+            vec2(resolution.0.max(1.0), resolution.1.max(1.0)),
+        );
+        for (name, value) in self.scriptShaderApi.uniforms_for(tag) {
+            lua_shaders::apply_uniform(&material, &name, &value);
+        }
+        for (name, _) in self.scriptShaderApi.samplers_for(tag) {
+            if let Some(texture) = self
+                .luaSpriteShaderTextures
+                .get(&(tag.to_string(), name.clone()))
+            {
+                material.set_texture(&name, texture.clone());
+            }
+        }
+        Some(material)
+    }
+
+    fn draw_character_with_shader(&self, aliases: &[&str], character: &CharacterSprite) {
+        let size = character
+            .current_frame_size()
+            .unwrap_or((CANVAS_WIDTH, CANVAS_HEIGHT));
+        let material = aliases
+            .iter()
+            .find_map(|tag| self.sprite_shader_material(tag, size));
+        if let Some(material) = material.as_ref() {
+            gl_use_material(material);
+        }
+        character.draw(&self.camera);
+        if material.is_some() {
+            gl_use_default_material();
+        }
+    }
+
     fn apply_lua_rust_commands(&mut self) {
         for command in self.scriptRustApi.take_commands() {
             match command {
@@ -9622,13 +9824,13 @@ impl PlayState {
             abot.draw(&self.camera);
         }
         if let Some(girlfriend) = self.girlfriendCharacter.as_ref() {
-            girlfriend.draw(&self.camera);
+            self.draw_character_with_shader(&["gf", "girlfriend"], girlfriend);
         }
         if let Some(opponent) = self.opponentCharacter.as_ref() {
-            opponent.draw(&self.camera);
+            self.draw_character_with_shader(&["dad", "opponent"], opponent);
         }
         if let Some(boyfriend) = self.boyfriendCharacter.as_ref() {
-            boyfriend.draw(&self.camera);
+            self.draw_character_with_shader(&["boyfriend", "bf"], boyfriend);
         }
         if self.stageVisible {
             if let Some(stage) = self.stageWorld.as_ref() {
@@ -9701,12 +9903,12 @@ impl PlayState {
             abot.draw(&self.camera);
         }
         if let Some(girlfriend) = self.girlfriendCharacter.as_ref() {
-            girlfriend.draw(&self.camera);
+            self.draw_character_with_shader(&["gf", "girlfriend"], girlfriend);
         }
         if let Some(opponent) = self.opponentCharacter.as_ref() {
-            opponent.draw(&self.camera);
+            self.draw_character_with_shader(&["dad", "opponent"], opponent);
         }
-        dead_boyfriend.draw(&self.camera);
+        self.draw_character_with_shader(&["boyfriend", "bf"], dead_boyfriend);
         if self.stageVisible {
             if let Some(stage) = self.stageWorld.as_ref() {
                 stage.draw_foreground(&self.camera);
@@ -11802,8 +12004,8 @@ fn formatTime(seconds: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        active_note_start, argb_color, automatic_strum_side, bf_icon_style_name,
-        cpu_controlled_for_prefs, equipped_skin_character_name, formatMoney,
+        LUA_SPRITE_VERTEX_SHADER, active_note_start, argb_color, automatic_strum_side,
+        bf_icon_style_name, cpu_controlled_for_prefs, equipped_skin_character_name, formatMoney,
         health_bar_texture_for_style, is_hidden_opponent_effect, lua_audio_asset_name,
         lua_font_asset_path, ms_popup_color, note_time_prefix_len, online_is_local_note,
         online_note_strum_side, opponent_side_alpha, parse_event_bool, parse_event_number,
@@ -11814,7 +12016,8 @@ mod tests {
         resolve_lua_tween_target, score_hud_text, script_function_stop,
         set_bar_background_script_property, set_bar_script_property, smooth_health_step,
         time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text, time_bar_text,
-        translate_psych_shader_source, trim_receptor_effects, visible_note_range,
+        translate_psych_shader_source, translate_psych_shader_source_for, trim_receptor_effects,
+        visible_note_range,
     };
     use crate::backend::BpmChange;
     use crate::backend::song::ChartNote;
@@ -11902,6 +12105,44 @@ mod tests {
         let main_body = translated.find("void main()").unwrap();
         assert!(!translated[..main_body].contains("vec2 uv ="));
         assert!(translated[main_body..].contains("vec2 uv = sineWave(vTexCoord);"));
+    }
+
+    #[test]
+    fn psych_sprite_shader_translation_preserves_color_and_input_alpha() {
+        let translated = translate_psych_shader_source_for(
+            r#"
+                #pragma header
+                uniform sampler2D bitmap;
+                void main()
+                {
+                    vec4 color = flixel_texture2D(bitmap, openfl_TextureCoordv);
+                    gl_FragColor = vec4(color.rgb, openfl_Alphav);
+                }
+            "#,
+            true,
+        );
+        assert_eq!(translated.matches("uniform sampler2D Texture;").count(), 1);
+        assert!(translated.contains("varying lowp vec4 vColor;"));
+        assert!(translated.contains("vec4 color = texture2D(Texture, vTexCoord);"));
+        assert!(translated.contains("gl_FragColor = vec4(color.rgb, vColor.a);"));
+        assert!(translated.contains("gl_FragColor *= vColor;"));
+        assert!(LUA_SPRITE_VERTEX_SHADER.contains("vColor = color0 / 255.0;"));
+    }
+
+    #[test]
+    fn psych_camera_shader_translation_removes_openfl_alpha_uniform() {
+        let translated = translate_psych_shader_source_for(
+            r#"
+                #pragma header
+                void main()
+                {
+                    gl_FragColor = vec4(1.0, 0.0, 0.0, openfl_Alphav);
+                }
+            "#,
+            false,
+        );
+        assert!(!translated.contains("openfl_Alphav"));
+        assert!(translated.contains("gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0);"));
     }
 
     #[test]
