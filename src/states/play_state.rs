@@ -372,17 +372,15 @@ fn equipped_skin_character_name(skin: &[String; 4], opponent_play: bool) -> Stri
     format!("{}{}", skin[0].trim(), suffix)
 }
 
-fn psych_step_at_position(
+fn psych_decimal_step_at_position(
     song_position: f32,
     initial_bpm: f32,
     bpm_changes: &[crate::backend::BpmChange],
-) -> i64 {
+) -> f32 {
     if !song_position.is_finite() || song_position <= 0.0 {
-        return 0;
+        return 0.0;
     }
 
-    // The chart parser already records the cumulative stepTime at every BPM
-    // change, so we can resume the timeline without rounding section lengths.
     let mut segment_start_ms = 0.0f32;
     let mut segment_start_step = 0.0f32;
     let mut bpm = initial_bpm.max(1.0);
@@ -398,7 +396,15 @@ fn psych_step_at_position(
 
     let step_duration = 15_000.0 / bpm;
     let elapsed_steps = (song_position - segment_start_ms).max(0.0) / step_duration;
-    (segment_start_step + elapsed_steps).floor() as i64
+    segment_start_step + elapsed_steps
+}
+
+fn psych_step_at_position(
+    song_position: f32,
+    initial_bpm: f32,
+    bpm_changes: &[crate::backend::BpmChange],
+) -> i64 {
+    psych_decimal_step_at_position(song_position, initial_bpm, bpm_changes).floor() as i64
 }
 
 const PSYCH_NOTE_HIT_HEALTH: f32 = 0.02;
@@ -2154,7 +2160,20 @@ impl PlayState {
         state
     }
 
+    fn current_decimal_steps(&self) -> (f32, f32) {
+        // Psych's MusicBeatState keeps curDecStep as a float so scripts can
+        // interpolate beat-driven effects. Follow the same BPM timeline used
+        // by psych_step_at_position, including a Lua setBpm() override.
+        let step = if let Some(bpm) = self.scriptBpmOverride {
+            psych_decimal_step_at_position(self.songPosition, bpm, &[])
+        } else {
+            psych_decimal_step_at_position(self.songPosition, self.songBaseBpm, &self.bpmChanges)
+        };
+        (step, step / 4.0)
+    }
+
     fn script_globals(&self, current_step: i64) -> Vec<(String, ScriptValue)> {
+        let (cur_dec_step, cur_dec_beat) = self.current_decimal_steps();
         let mut globals = vec![
             (
                 "songName".to_string(),
@@ -2223,6 +2242,14 @@ impl PlayState {
                 ScriptValue::Integer(current_step.div_euclid(4)),
             ),
             (
+                "curDecStep".to_string(),
+                ScriptValue::Number(cur_dec_step as f64),
+            ),
+            (
+                "curDecBeat".to_string(),
+                ScriptValue::Number(cur_dec_beat as f64),
+            ),
+            (
                 "curSection".to_string(),
                 ScriptValue::Integer(self.currentCameraSection as i64),
             ),
@@ -2285,6 +2312,26 @@ impl PlayState {
             (
                 "ratingPercent".to_string(),
                 ScriptValue::Number(self.ratingPercent as f64),
+            ),
+            (
+                "rating".to_string(),
+                ScriptValue::Number(self.ratingPercent as f64),
+            ),
+            (
+                "totalPlayed".to_string(),
+                ScriptValue::Integer(self.totalPlayed as i64),
+            ),
+            (
+                "totalNotesHit".to_string(),
+                ScriptValue::Number(self.totalNotesHit as f64),
+            ),
+            (
+                "healthGainMult".to_string(),
+                ScriptValue::Number(self.healthGain as f64),
+            ),
+            (
+                "healthLossMult".to_string(),
+                ScriptValue::Number(self.healthLoss as f64),
             ),
             (
                 "ratingName".to_string(),
@@ -3530,6 +3577,7 @@ impl PlayState {
                 ScriptValue::Integer(self.ClientPrefs.data.comboOffset[1] as i64),
             ),
             ("chartSpeed", ScriptValue::Number(self.chartSpeed as f64)),
+            ("healthGain", ScriptValue::Number(self.healthGain as f64)),
             ("healthLoss", ScriptValue::Number(self.healthLoss as f64)),
             ("practiceMode", ScriptValue::Boolean(self.practiceMode)),
             (
@@ -12022,9 +12070,10 @@ mod tests {
         lua_font_asset_path, ms_popup_color, note_time_prefix_len, online_is_local_note,
         online_note_strum_side, opponent_side_alpha, parse_event_bool, parse_event_number,
         parse_screen_shake_pair, parse_strum_tween_target, psych_botplay_note_ready,
-        psych_health_after_hit, psych_health_after_miss, psych_health_after_opponent_drain,
-        psych_health_icon_beat_rotation, psych_health_icon_frames, psych_note_strum_side,
-        psych_scroll_speed, psych_step_at_position, ratingNameForPercent, rendered_notes_hud_text,
+        psych_decimal_step_at_position, psych_health_after_hit, psych_health_after_miss,
+        psych_health_after_opponent_drain, psych_health_icon_beat_rotation,
+        psych_health_icon_frames, psych_note_strum_side, psych_scroll_speed,
+        psych_step_at_position, ratingNameForPercent, rendered_notes_hud_text,
         resolve_lua_tween_target, score_hud_text, script_function_stop,
         set_bar_background_script_property, set_bar_script_property, smooth_health_step,
         time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text, time_bar_text,
@@ -12749,6 +12798,32 @@ mod tests {
         assert_eq!(psych_step_at_position(1_000.0, 120.0, &changes), 8);
         assert_eq!(psych_step_at_position(1_125.0, 120.0, &changes), 10);
         assert_eq!(psych_step_at_position(2_000.0, 120.0, &changes), 18);
+    }
+
+    #[test]
+    fn decimal_script_step_matches_psych_beat_interpolation() {
+        let changes = [
+            BpmChange {
+                songTime: 1_000.0,
+                stepTime: 8.0,
+                bpm: 240.0,
+            },
+            BpmChange {
+                songTime: 1_500.0,
+                stepTime: 16.0,
+                bpm: 60.0,
+            },
+        ];
+
+        assert!((psych_decimal_step_at_position(999.0, 120.0, &changes) - 7.992).abs() < 0.001);
+        assert!((psych_decimal_step_at_position(1_125.0, 120.0, &changes) - 10.0).abs() < 0.001);
+        assert!((psych_decimal_step_at_position(2_000.0, 120.0, &changes) - 18.0).abs() < 0.001);
+        for position in [0.0, 250.0, 1_250.0, 1_800.0, 2_400.0] {
+            assert_eq!(
+                psych_decimal_step_at_position(position, 120.0, &changes).floor() as i64,
+                psych_step_at_position(position, 120.0, &changes)
+            );
+        }
     }
 
     #[test]
