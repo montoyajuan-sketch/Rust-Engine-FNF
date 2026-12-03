@@ -1283,6 +1283,7 @@ pub struct LuaSprite {
     pub scale_x: f32,
     pub scale_y: f32,
     pub visible: bool,
+    pub active: bool,
     pub flip_x: bool,
     pub flip_y: bool,
     pub scroll_x: f32,
@@ -1331,6 +1332,7 @@ impl LuaSprite {
             scale_x: 1.0,
             scale_y: 1.0,
             visible: true,
+            active: true,
             flip_x: false,
             flip_y: false,
             scroll_x: 1.0,
@@ -1716,6 +1718,9 @@ impl LuaSprite {
     /// Advances the active animation and returns true exactly once when a
     /// non-looping animation reaches its final frame.
     pub fn update(&mut self, elapsed: f32) -> bool {
+        if !self.active {
+            return false;
+        }
         if let Some(name) = self.current_animate_animation.clone()
             && let Some(animation) = self.animate_animations.get_mut(&name)
         {
@@ -1852,6 +1857,10 @@ impl LuaSprite {
                 self.visible = value;
                 true
             }),
+            "active" => boolean_value(value).is_some_and(|value| {
+                self.active = value;
+                true
+            }),
             "antialiasing" => boolean_value(value).is_some_and(|value| {
                 self.antialiasing = value;
                 self.apply_filter();
@@ -1898,6 +1907,7 @@ impl LuaSprite {
             "offset.x" => ScriptValue::Number(self.offset_x as f64),
             "offset.y" => ScriptValue::Number(self.offset_y as f64),
             "visible" => ScriptValue::Boolean(self.visible),
+            "active" => ScriptValue::Boolean(self.active),
             "antialiasing" => ScriptValue::Boolean(self.antialiasing),
             "flipX" => ScriptValue::Boolean(self.flip_x),
             "flipY" => ScriptValue::Boolean(self.flip_y),

@@ -695,6 +695,7 @@ impl LuaPropertyBridge {
                 ("alpha", ScriptValue::Number(1.0)),
                 ("angle", ScriptValue::Number(0.0)),
                 ("visible", ScriptValue::Boolean(true)),
+                ("active", ScriptValue::Boolean(true)),
                 ("scale.x", ScriptValue::Number(1.0)),
                 ("scale.y", ScriptValue::Number(1.0)),
                 ("scrollFactor.x", ScriptValue::Number(1.0)),
@@ -1504,6 +1505,9 @@ mod tests {
                 deprecated_x = getPropertyLuaSprite('sprite', 'x')
                 deprecated_set = setPropertyLuaSprite('sprite', 'x', 140)
                 deprecated_after = getPropertyLuaSprite('sprite', 'x')
+                active_default = getProperty('sprite.active')
+                setProperty('sprite.active', false)
+                active_set = getProperty('sprite.active')
             "#,
         )
         .unwrap();
@@ -1556,6 +1560,14 @@ mod tests {
         assert_eq!(
             script.get_global("deprecated_set").unwrap(),
             ScriptValue::Boolean(true)
+        );
+        assert_eq!(
+            script.get_global("active_default").unwrap(),
+            ScriptValue::Boolean(true)
+        );
+        assert_eq!(
+            script.get_global("active_set").unwrap(),
+            ScriptValue::Boolean(false)
         );
 
         let writes = bridge.take_writes();

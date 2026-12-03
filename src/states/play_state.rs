@@ -4245,6 +4245,7 @@ impl PlayState {
                 "alpha",
                 "angle",
                 "visible",
+                "active",
                 "antialiasing",
                 "flipX",
                 "flipY",
