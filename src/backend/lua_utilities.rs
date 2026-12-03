@@ -1,7 +1,9 @@
 //! Small, safe Psych Lua utility helpers (color constants and debug output).
 use crate::backend::script_runtime::ScriptManager;
 use mlua::{Lua, Table, Value, Variadic};
-use std::path::{Component, PathBuf};
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 pub fn register_api(manager: &mut ScriptManager) {
     manager.register_api(|lua: &Lua| {
@@ -157,6 +159,35 @@ pub fn register_api(manager: &mut ScriptManager) {
                     eprintln!("[Lua] {message}");
                 }
                 Ok(())
+            })?,
+        )?;
+
+        // Psych's getModSetting() defaults to the invoking script's mod folder,
+        // reads defaults from data/settings.json and overlays values saved by
+        // the Mods menu, exactly like LuaUtils.getModSetting().
+        lua.globals().set(
+            "getModSetting",
+            lua.create_function(|lua, (save_tag, mod_name): (String, Option<String>)| {
+                let mod_name = mod_name.filter(|name| !name.trim().is_empty()).or_else(|| {
+                    lua.globals()
+                        .get::<Option<String>>("modFolder")
+                        .ok()
+                        .flatten()
+                });
+                let Some(mod_name) = mod_name else {
+                    return Ok(Value::Nil);
+                };
+                let Some(settings_path) = crate::backend::mod_support::mod_settings_path(&mod_name)
+                else {
+                    return Ok(Value::Nil);
+                };
+                let storage_path = crate::backend::mod_support::mod_settings_storage_path();
+                let Some(value) =
+                    lookup_mod_setting(&settings_path, &storage_path, &mod_name, save_tag.trim())
+                else {
+                    return Ok(Value::Nil);
+                };
+                crate::backend::lua_save::json_to_lua(lua, &value)
             })?,
         )?;
 
@@ -428,9 +459,205 @@ fn parse_hex_color(value: &str) -> Option<u32> {
     })
 }
 
+/// Reads one Psych mod setting. Values saved by the Mods menu win over the
+/// defaults declared in `mods/<mod>/data/settings.json`, matching Psych's
+/// FlxSave cache. Keybinds always come back as `{keyboard, gamepad}` tables.
+fn lookup_mod_setting(
+    settings_path: &Path,
+    storage_path: &Path,
+    mod_name: &str,
+    save_tag: &str,
+) -> Option<JsonValue> {
+    if save_tag.is_empty() {
+        return None;
+    }
+    let parsed: JsonValue = serde_json::from_str(&fs::read_to_string(settings_path).ok()?).ok()?;
+    let entries = parsed.as_array()?;
+    let descriptor = entries.iter().find(|entry| {
+        entry.get("save").and_then(JsonValue::as_str).map(str::trim) == Some(save_tag)
+    });
+
+    let saved = fs::read_to_string(storage_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<JsonValue>(&raw).ok())
+        .and_then(|root| root.get(mod_name).and_then(JsonValue::as_object).cloned())
+        .unwrap_or_default();
+    if let Some(value) = saved.get(save_tag) {
+        if let Some(descriptor) = descriptor.filter(|entry| is_keybind_setting(entry)) {
+            return Some(keybind_setting_value(Some(descriptor), Some(value)));
+        }
+        return Some(value.clone());
+    }
+
+    let descriptor = descriptor?;
+    if is_keybind_setting(descriptor) {
+        return Some(keybind_setting_value(Some(descriptor), None));
+    }
+    descriptor
+        .get("value")
+        .filter(|value| !value.is_null())
+        .cloned()
+}
+
+fn is_keybind_setting(entry: &JsonValue) -> bool {
+    entry
+        .get("type")
+        .and_then(JsonValue::as_str)
+        .map(|kind| matches!(kind.trim().to_ascii_lowercase().as_str(), "keybind" | "key"))
+        .unwrap_or(false)
+}
+
+fn keybind_setting_value(descriptor: Option<&JsonValue>, saved: Option<&JsonValue>) -> JsonValue {
+    let saved_object = saved.and_then(JsonValue::as_object);
+    let mut table = JsonMap::new();
+    for key in ["keyboard", "gamepad"] {
+        let value = saved_object
+            .and_then(|object| object.get(key))
+            .filter(|value| !value.is_null())
+            .or_else(|| {
+                descriptor
+                    .and_then(|entry| entry.get(key))
+                    .filter(|value| !value.is_null())
+            })
+            .cloned()
+            .unwrap_or_else(|| JsonValue::String("NONE".into()));
+        table.insert(key.to_string(), value);
+    }
+    JsonValue::Object(table)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_SETTINGS_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_settings(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let id = NEXT_SETTINGS_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rust-engine-mod-settings-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let settings = root.join("mods/Test Mod/data/settings.json");
+        let storage = root.join("save/mod_settings.json");
+        (root, settings, storage)
+    }
+
+    #[test]
+    fn mod_settings_prefer_saved_values_and_fall_back_to_descriptors() {
+        let (root, settings_path, storage_path) = temp_settings("defaults");
+        fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        fs::write(
+            &settings_path,
+            r#"[
+                {"save": "enabled", "type": "bool", "value": true},
+                {"save": "volume", "type": "int", "value": 7},
+                {"save": "label", "type": "string", "value": "normal"},
+                {"save": "keys", "type": "keybind", "keyboard": "A", "gamepad": "X"},
+                {"save": "noDefault", "type": "float"}
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            lookup_mod_setting(&settings_path, &storage_path, "Test Mod", "enabled"),
+            Some(JsonValue::Bool(true))
+        );
+        assert_eq!(
+            lookup_mod_setting(&settings_path, &storage_path, "Test Mod", "volume"),
+            Some(JsonValue::from(7))
+        );
+        assert_eq!(
+            lookup_mod_setting(&settings_path, &storage_path, "Test Mod", "label"),
+            Some(JsonValue::String("normal".into()))
+        );
+        assert_eq!(
+            lookup_mod_setting(&settings_path, &storage_path, "Test Mod", "noDefault"),
+            None
+        );
+        assert_eq!(
+            lookup_mod_setting(&settings_path, &storage_path, "Test Mod", "missing"),
+            None
+        );
+        let keys = lookup_mod_setting(&settings_path, &storage_path, "Test Mod", "keys").unwrap();
+        assert_eq!(keys["keyboard"], JsonValue::String("A".into()));
+        assert_eq!(keys["gamepad"], JsonValue::String("X".into()));
+
+        fs::create_dir_all(storage_path.parent().unwrap()).unwrap();
+        fs::write(
+            &storage_path,
+            r#"{"Test Mod": {"enabled": false, "custom": 12}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            lookup_mod_setting(&settings_path, &storage_path, "Test Mod", "enabled"),
+            Some(JsonValue::Bool(false))
+        );
+        assert_eq!(
+            lookup_mod_setting(&settings_path, &storage_path, "Test Mod", "custom"),
+            Some(JsonValue::from(12))
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mod_settings_require_the_mod_settings_file() {
+        let (root, settings_path, storage_path) = temp_settings("missing-file");
+        fs::create_dir_all(storage_path.parent().unwrap()).unwrap();
+        fs::write(&storage_path, r#"{"Test Mod": {"enabled": true}}"#).unwrap();
+        assert_eq!(
+            lookup_mod_setting(&settings_path, &storage_path, "Test Mod", "enabled"),
+            None
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn get_mod_setting_is_available_from_lua_with_the_script_mod_folder() {
+        let mods_dir = std::env::current_exe()
+            .expect("test executable path")
+            .parent()
+            .expect("test executable directory")
+            .join("mods");
+        let folder = format!(
+            "getmodsettingtest{}{}",
+            std::process::id(),
+            NEXT_SETTINGS_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let mod_dir = mods_dir.join(&folder);
+        let data_dir = mod_dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"[
+                {"save": "enabled", "type": "bool", "value": true},
+                {"save": "volume", "type": "int", "value": 7},
+                {"save": "keys", "type": "keybind", "keyboard": "A", "gamepad": "X"}
+            ]"#,
+        )
+        .unwrap();
+        let script_path = mod_dir.join("settings_test.lua");
+        fs::write(
+            &script_path,
+            r#"
+                assert(getModSetting('enabled') == true)
+                assert(getModSetting('volume') == 7)
+                local keys = getModSetting('keys')
+                assert(keys.keyboard == 'A' and keys.gamepad == 'X')
+                assert(getModSetting('missing') == nil)
+                assert(getModSetting('enabled', 'missing-mod') == nil)
+            "#,
+        )
+        .unwrap();
+
+        crate::backend::mod_support::initialize();
+        let mut manager =
+            ScriptManager::new(crate::backend::script_runtime::ScriptRuntimeConfig::default());
+        register_api(&mut manager);
+        assert!(manager.load_script(&script_path).unwrap());
+        let _ = fs::remove_dir_all(mod_dir);
+    }
 
     #[test]
     fn color_helpers_accept_common_names_and_hex_forms() {

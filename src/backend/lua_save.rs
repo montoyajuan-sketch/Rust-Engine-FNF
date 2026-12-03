@@ -224,7 +224,7 @@ fn write_slot(slot: &SaveSlot) -> mlua::Result<()> {
         .map_err(|error| mlua::Error::RuntimeError(format!("could not write save data: {error}")))
 }
 
-fn json_to_lua(lua: &Lua, value: &JsonValue) -> mlua::Result<Value> {
+pub(crate) fn json_to_lua(lua: &Lua, value: &JsonValue) -> mlua::Result<Value> {
     Ok(match value {
         JsonValue::Null => Value::Nil,
         JsonValue::Bool(value) => Value::Boolean(*value),
