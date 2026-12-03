@@ -492,6 +492,14 @@ fn add_character_script_properties(
         ScriptValue::Number(character.scale as f64),
     );
     properties.insert(
+        format!("{prefix}.scale.x"),
+        ScriptValue::Number(character.scale as f64),
+    );
+    properties.insert(
+        format!("{prefix}.scale.y"),
+        ScriptValue::Number(character.scale as f64),
+    );
+    properties.insert(
         format!("{prefix}.curCharacter"),
         ScriptValue::String(character.name.clone()),
     );
@@ -526,6 +534,23 @@ fn add_character_script_properties(
     );
     properties.insert(format!("{prefix}.scrollFactor.x"), ScriptValue::Number(1.0));
     properties.insert(format!("{prefix}.scrollFactor.y"), ScriptValue::Number(1.0));
+    // FlxAnimationController state, commonly checked by Psych scripts.
+    properties.insert(
+        format!("{prefix}.animation.curAnim.name"),
+        ScriptValue::String(character.current_animation_name().to_string()),
+    );
+    properties.insert(
+        format!("{prefix}.animation.curAnim.finished"),
+        ScriptValue::Boolean(character.is_animation_finished()),
+    );
+    properties.insert(
+        format!("{prefix}.animation.curAnim.curFrame"),
+        ScriptValue::Integer(character.current_frame_index() as i64),
+    );
+    properties.insert(
+        format!("{prefix}.animation.curAnim.numFrames"),
+        ScriptValue::Integer(character.current_animation_frame_count() as i64),
+    );
     let group = match prefix {
         "boyfriend" => "boyfriendGroup",
         "dad" => "dadGroup",
@@ -671,6 +696,10 @@ fn set_character_script_property(
             character.scale = value.max(0.01);
             true
         }),
+        "scale.x" | "scale.y" => script_number(value).is_some_and(|value| {
+            character.scale = value.max(0.01);
+            true
+        }),
         "flipX" => script_boolean(value).is_some_and(|value| {
             character.flip_x = value;
             true
@@ -681,6 +710,10 @@ fn set_character_script_property(
         }),
         "stunned" => script_boolean(value).is_some_and(|value| {
             character.stunned = value;
+            true
+        }),
+        "animation.curAnim.curFrame" => script_number(value).is_some_and(|value| {
+            character.set_current_frame_index(value.max(0.0) as usize);
             true
         }),
         _ => false,

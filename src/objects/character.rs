@@ -722,6 +722,24 @@ impl CharacterSprite {
         self.animation_finished
     }
 
+    pub fn current_frame_index(&self) -> usize {
+        self.current_frame
+    }
+
+    pub fn current_animation_frame_count(&self) -> usize {
+        self.animations
+            .get(&self.current_animation)
+            .map_or(0, |animation| animation.frames.len())
+    }
+
+    pub fn set_current_frame_index(&mut self, frame: usize) {
+        if let Some(animation) = self.animations.get(&self.current_animation)
+            && !animation.frames.is_empty()
+        {
+            self.current_frame = frame.min(animation.frames.len() - 1);
+        }
+    }
+
     /// Name of the currently playing Psych animation, for menu camera framing.
     pub fn current_animation_name(&self) -> &str {
         &self.current_animation
