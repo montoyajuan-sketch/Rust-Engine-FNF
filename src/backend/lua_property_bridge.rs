@@ -1215,7 +1215,9 @@ fn class_property_path(class: &str, variable: &str) -> Option<&'static str> {
 }
 
 fn normalize_group_name(group: &str) -> &'static str {
-    if group.eq_ignore_ascii_case("notes") {
+    if group.eq_ignore_ascii_case("notes") || group.eq_ignore_ascii_case("unspawnNotes") {
+        // The engine materializes every chart note when the song loads, so
+        // Psych's unspawned list shares the same records and chart order.
         "notes"
     } else if group.eq_ignore_ascii_case("strumLineNotes") {
         "strumLineNotes"
@@ -1387,6 +1389,41 @@ mod tests {
         assert_eq!(calls[3].target, "tag");
         assert_eq!(calls[3].method, "anim.pause");
         assert!(calls[3].args.is_empty());
+    }
+
+    #[test]
+    fn unspawn_notes_alias_targets_the_live_note_group() {
+        let directory = TestDirectory::new();
+        let script_path = directory.0.join("unspawn_notes.lua");
+        fs::write(
+            &script_path,
+            r#"
+                note_type = getPropertyFromGroup('unspawnNotes', 0, 'noteType')
+                setPropertyFromGroup('unspawnNotes', 0, 'ignoreNote', true)
+            "#,
+        )
+        .unwrap();
+
+        let bridge = LuaPropertyBridge::default();
+        bridge.update_groups(HashMap::from([(
+            "notes".to_string(),
+            vec![HashMap::from([(
+                "noteType".to_string(),
+                ScriptValue::String("hurt".to_string()),
+            )])],
+        )]));
+        let mut manager = ScriptManager::new(ScriptRuntimeConfig::default());
+        bridge.register_api(&mut manager);
+        manager.load_script(&script_path).unwrap();
+
+        assert_eq!(
+            manager.scripts()[0].get_global("note_type").unwrap(),
+            ScriptValue::String("hurt".to_string())
+        );
+        let writes = bridge.take_writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].path, "notes[0].ignoreNote");
+        assert_eq!(writes[0].value, ScriptValue::Boolean(true));
     }
 
     #[test]

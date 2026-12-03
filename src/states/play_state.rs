@@ -561,6 +561,10 @@ fn add_character_script_properties(
         ScriptValue::String(character.name.clone()),
     );
     properties.insert(
+        format!("{prefix}.healthIcon"),
+        ScriptValue::String(character.health_icon.clone()),
+    );
+    properties.insert(
         format!("{prefix}.specialAnim"),
         ScriptValue::Boolean(character.special_anim_lock),
     );
@@ -781,6 +785,14 @@ fn set_character_script_property(
             character.special_anim_lock = value;
             true
         }),
+        "healthIcon" => {
+            if let ScriptValue::String(icon) = value {
+                character.health_icon = icon.clone();
+                true
+            } else {
+                false
+            }
+        }
         "stunned" => script_boolean(value).is_some_and(|value| {
             character.stunned = value;
             true
@@ -3882,6 +3894,10 @@ impl PlayState {
                 ScriptValue::Integer(self.notes.len() as i64),
             ),
             (
+                "unspawnNotes.length",
+                ScriptValue::Integer(self.notes.len() as i64),
+            ),
+            (
                 "strumLineNotes.length",
                 ScriptValue::Integer(self.strumLineNotes.len() as i64),
             ),
@@ -4021,6 +4037,19 @@ impl PlayState {
             ),
         ] {
             properties.insert(name.to_string(), value);
+        }
+
+        // Psych's cameras expose the game's fixed canvas size. The engine
+        // draws a single 1280x720 canvas, so all three cameras report it.
+        for camera in ["camGame", "camHUD", "camOther"] {
+            properties.insert(
+                format!("{camera}.width"),
+                ScriptValue::Number(CANVAS_WIDTH as f64),
+            );
+            properties.insert(
+                format!("{camera}.height"),
+                ScriptValue::Number(CANVAS_HEIGHT as f64),
+            );
         }
 
         add_bar_script_properties(&mut properties, "healthBar", &self.healthBar);
