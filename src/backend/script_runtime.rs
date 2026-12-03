@@ -572,6 +572,15 @@ impl ScriptInstance {
             .map_err(|error| {
                 ScriptError::new(&path, ScriptErrorPhase::Initialize, error.to_string())
             })?;
+        // Psych's per-script debug flags. Scripts read and toggle these.
+        globals.set("luaDebugMode", false).map_err(|error| {
+            ScriptError::new(&path, ScriptErrorPhase::Initialize, error.to_string())
+        })?;
+        globals
+            .set("luaDeprecatedWarnings", true)
+            .map_err(|error| {
+                ScriptError::new(&path, ScriptErrorPhase::Initialize, error.to_string())
+            })?;
         for (name, value) in [
             ("Function_Stop", FUNCTION_STOP),
             ("Function_Continue", FUNCTION_CONTINUE),
@@ -1354,6 +1363,16 @@ mod tests {
         assert_eq!(
             manager.scripts()[0].get_global("loaded_song").unwrap(),
             ScriptValue::String("Test Song".to_string())
+        );
+        assert_eq!(
+            manager.scripts()[0].get_global("luaDebugMode").unwrap(),
+            ScriptValue::Boolean(false)
+        );
+        assert_eq!(
+            manager.scripts()[0]
+                .get_global("luaDeprecatedWarnings")
+                .unwrap(),
+            ScriptValue::Boolean(true)
         );
     }
 

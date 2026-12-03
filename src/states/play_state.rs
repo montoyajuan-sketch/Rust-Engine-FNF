@@ -453,6 +453,25 @@ fn script_boolean(value: &ScriptValue) -> Option<bool> {
     }
 }
 
+/// FlxSprite.color accepts packed ARGB integers, numbers or color strings.
+fn script_color(value: &ScriptValue) -> Option<Color> {
+    match value {
+        ScriptValue::Integer(value) => Some(argb_color(*value as u32)),
+        ScriptValue::Number(value) if value.is_finite() => Some(argb_color(*value as u32)),
+        ScriptValue::String(value) => {
+            crate::backend::lua_utilities::psych_color_from_string(value).map(argb_color)
+        }
+        _ => None,
+    }
+}
+
+fn color_to_argb(color: Color) -> u32 {
+    ((color.a * 255.0).round() as u32) << 24
+        | ((color.r * 255.0).round() as u32) << 16
+        | ((color.g * 255.0).round() as u32) << 8
+        | (color.b * 255.0).round() as u32
+}
+
 /// Psych only cancels the caller when a callback returns exactly
 /// `Function_Stop`; `Function_StopLua` stops dispatch, and `Function_StopAll`
 /// additionally stops HScript, but neither cancels the gameplay action.
@@ -482,6 +501,10 @@ fn add_character_script_properties(
     properties.insert(
         format!("{prefix}.alpha"),
         ScriptValue::Number(character.alpha as f64),
+    );
+    properties.insert(
+        format!("{prefix}.color"),
+        ScriptValue::Integer(color_to_argb(character.color) as i64),
     );
     properties.insert(
         format!("{prefix}.visible"),
@@ -686,6 +709,22 @@ fn set_character_script_property(
         }),
         "alpha" => script_number(value).is_some_and(|value| {
             character.alpha = value.clamp(0.0, 1.0);
+            true
+        }),
+        "color" => script_color(value).is_some_and(|color| {
+            character.color = color;
+            true
+        }),
+        "color.r" => script_number(value).is_some_and(|value| {
+            character.color.r = value.clamp(0.0, 1.0);
+            true
+        }),
+        "color.g" => script_number(value).is_some_and(|value| {
+            character.color.g = value.clamp(0.0, 1.0);
+            true
+        }),
+        "color.b" => script_number(value).is_some_and(|value| {
+            character.color.b = value.clamp(0.0, 1.0);
             true
         }),
         "visible" => script_boolean(value).is_some_and(|value| {
@@ -1476,6 +1515,9 @@ pub struct PlayState {
     /// not identify the mod that transmitted them. This override keeps asset
     /// and Lua resolution tied to the originating pack for the whole song.
     pub onlineChartModFolder: String,
+    /// Psych's `Mods.currentModDirectory` for this song: the pack that owns
+    /// the chart, or empty for base-game charts.
+    pub songModFolder: String,
     pub songLoaded: bool,
     pub songStarted: bool,
     /// Stays true from the first successful `startCountdown` until the next
@@ -1972,6 +2014,7 @@ impl PlayState {
             bpmChanges: Vec::new(),
             chartPath: None,
             onlineChartModFolder: String::new(),
+            songModFolder: String::new(),
             songLoaded: false,
             songStarted: false,
             startedCountdown: false,
@@ -2259,7 +2302,10 @@ impl PlayState {
                 "chartingMode".to_string(),
                 ScriptValue::Boolean(self.chartingMode),
             ),
-            ("bpm".to_string(), ScriptValue::Number(self.songBpm as f64)),
+            (
+                "bpm".to_string(),
+                ScriptValue::Number(self.songBaseBpm as f64),
+            ),
             (
                 "crochet".to_string(),
                 ScriptValue::Number(self.crochet as f64),
@@ -2492,6 +2538,10 @@ impl PlayState {
                 ),
             ),
             (
+                "currentModDirectory".to_string(),
+                ScriptValue::String(self.songModFolder.clone()),
+            ),
+            (
                 "hasVocals".to_string(),
                 ScriptValue::Boolean(self.songHasVocals),
             ),
@@ -2554,6 +2604,14 @@ impl PlayState {
             (
                 "splashAlpha".to_string(),
                 ScriptValue::Number(self.ClientPrefs.data.splashAlpha as f64),
+            ),
+            (
+                "healthBarAlpha".to_string(),
+                ScriptValue::Number(self.ClientPrefs.data.healthBarAlpha as f64),
+            ),
+            (
+                "instakillOnMiss".to_string(),
+                ScriptValue::Boolean(self.instakillOnMiss),
             ),
             (
                 "buildTarget".to_string(),
@@ -2636,6 +2694,9 @@ impl PlayState {
             "y" => Some(character.world_position.y),
             "alpha" => Some(character.alpha),
             "scale" => Some(character.scale),
+            "color.r" => Some(character.color.r),
+            "color.g" => Some(character.color.g),
+            "color.b" => Some(character.color.b),
             _ => None,
         }
     }
@@ -6120,31 +6181,28 @@ impl PlayState {
         self.prepare_lua_chart_events();
         self.dispatch_script_callback("onCreatePost", &[]);
 
-        // Psych calls onSpawnNote for note heads as they enter the active note
-        // group. Rust Engine keeps the chart in one vector, so dispatch the same
-        // setup callback for Fallen OS's special note types once their scripts
-        // and note-property snapshot are ready.
+        // Psych calls onSpawnNote as each note enters the active note group.
+        // Rust Engine keeps the whole chart in one vector and exposes every
+        // note from the start, so dispatch the setup callback once for each
+        // note head once scripts and the note-property snapshot are ready.
+        // noteSpawn is a one-shot event per note, so this keeps total work
+        // equivalent to Psych while making onSpawnNote work for every chart.
         let spawn_callbacks = self
             .notes
             .iter()
             .enumerate()
-            .filter(|(_, note)| {
-                matches!(
-                    note.noteType.as_str(),
-                    "No Animation" | "Hurt Note" | "Invisible Hurt Note" | "Insta-Kill Note"
-                )
-            })
             .map(|(index, note)| {
                 (
                     index,
                     note.noteData,
                     note.noteType.clone(),
                     note.isSustainNote,
+                    note.strumTime as f64,
                 )
             })
             .collect::<Vec<_>>();
         if !self.ClientPrefs.data.noSpawnFunc {
-            for (index, lane, note_type, sustain) in spawn_callbacks {
+            for (index, lane, note_type, sustain, strum_time) in spawn_callbacks {
                 self.dispatch_script_callback(
                     "onSpawnNote",
                     &[
@@ -6152,6 +6210,7 @@ impl PlayState {
                         ScriptValue::Integer(lane as i64),
                         ScriptValue::String(note_type),
                         ScriptValue::Boolean(sustain),
+                        ScriptValue::Number(strum_time),
                     ],
                 );
             }
@@ -6330,6 +6389,7 @@ impl PlayState {
         } else {
             self.onlineChartModFolder.trim().to_string()
         };
+        self.songModFolder = chart_mod_folder.clone();
 
         // Psych Online equips the selected skin only when the chart does not
         // already request a character from that same character family.

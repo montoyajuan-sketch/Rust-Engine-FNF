@@ -68,6 +68,8 @@ pub struct CharacterSprite {
     pub stunned: bool,
     pub idle_suffix: String,
     pub alpha: f32,
+    /// FlxSprite.color tint, exposed to Lua as a packed ARGB integer.
+    pub color: Color,
     pub visible: bool,
     atlases: Vec<CharacterAtlas>,
     flx_animate: Option<FlxAnimateAtlas>,
@@ -364,6 +366,7 @@ impl CharacterSprite {
             stunned: false,
             idle_suffix: String::new(),
             alpha: 1.0,
+            color: Color::new(1.0, 1.0, 1.0, 1.0),
             visible: true,
             atlases,
             flx_animate,
@@ -635,18 +638,24 @@ impl CharacterSprite {
         let parallax_y = camera.scroll.y * (1.0 - self.scroll_factor.y);
         let base_x = self.world_position.x + parallax_x;
         let base_y = self.world_position.y + parallax_y;
+        let tint = Color::new(
+            self.color.r,
+            self.color.g,
+            self.color.b,
+            (self.alpha * self.color.a).clamp(0.0, 1.0),
+        );
 
         match character_frame {
             CharacterFrame::FlxAnimate { frame_index } => {
                 if let Some(animate) = self.flx_animate.as_ref() {
-                    animate.draw_frame(
+                    animate.draw_frame_tinted(
                         *frame_index,
                         vec2(
                             base_x - animation.offsets[0] * self.scale,
                             base_y - animation.offsets[1] * self.scale,
                         ),
                         self.scale,
-                        self.alpha,
+                        tint,
                         self.flip_x,
                     );
                 }
@@ -665,7 +674,7 @@ impl CharacterSprite {
                     &character_atlas.texture,
                     x,
                     y,
-                    Color::new(1.0, 1.0, 1.0, self.alpha.clamp(0.0, 1.0)),
+                    tint,
                     DrawTextureParams {
                         dest_size: Some(vec2(
                             frame.source.w * self.scale,
