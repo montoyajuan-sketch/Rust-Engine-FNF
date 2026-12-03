@@ -20,6 +20,7 @@ use crate::backend::lua_gameplay::{LuaGameplayApi, LuaGameplayCommand};
 use crate::backend::lua_input::LuaInputApi;
 use crate::backend::lua_property_bridge::{LuaPropertyBridge, LuaPropertyGroup, LuaPropertyWrite};
 use crate::backend::lua_rust::{LuaRustApi, LuaRustCommand};
+use crate::backend::lua_save::LuaSaveApi;
 use crate::backend::lua_scheduler::{
     LuaSchedulerApi, LuaSchedulerCommand, LuaTimer, LuaTween, LuaTweenProperty,
 };
@@ -343,6 +344,25 @@ fn add_character_script_properties(
         format!("{prefix}.flipX"),
         ScriptValue::Boolean(character.flip_x),
     );
+    let (frame_width, frame_height) = character.current_frame_size().unwrap_or((0.0, 0.0));
+    properties.insert(
+        format!("{prefix}.width"),
+        ScriptValue::Number((frame_width * character.scale) as f64),
+    );
+    properties.insert(
+        format!("{prefix}.height"),
+        ScriptValue::Number((frame_height * character.scale) as f64),
+    );
+    properties.insert(
+        format!("{prefix}.frameWidth"),
+        ScriptValue::Number(frame_width as f64),
+    );
+    properties.insert(
+        format!("{prefix}.frameHeight"),
+        ScriptValue::Number(frame_height as f64),
+    );
+    properties.insert(format!("{prefix}.scrollFactor.x"), ScriptValue::Number(1.0));
+    properties.insert(format!("{prefix}.scrollFactor.y"), ScriptValue::Number(1.0));
     let group = match prefix {
         "boyfriend" => "boyfriendGroup",
         "dad" => "dadGroup",
@@ -1935,6 +1955,7 @@ impl PlayState {
         let rust_api = state.scriptRustApi.clone();
         rust_api.register_api(&mut state.scriptManager);
         lua_utilities::register_api(&mut state.scriptManager);
+        LuaSaveApi::default().register_api(&mut state.scriptManager);
         let input_api = state.scriptInputApi.clone();
         input_api.set_keyboard_binds(state.ClientPrefs.data.keyboardBinds.clone());
         input_api.register_api(&mut state.scriptManager);
@@ -2963,6 +2984,21 @@ impl PlayState {
                         }
                     }
                 }
+                LuaSpriteCommand::AddAnimationFrames {
+                    tag,
+                    name,
+                    frames,
+                    framerate,
+                    looped,
+                } => {
+                    if let Some(sprite) =
+                        self.luaSprites.iter_mut().find(|sprite| sprite.tag == tag)
+                    {
+                        if !sprite.add_animation_frames(name.clone(), &frames, framerate, looped) {
+                            eprintln!("Lua sprite frame animation not found [{tag}]: {name}");
+                        }
+                    }
+                }
                 LuaSpriteCommand::PlayAnimation {
                     tag,
                     name,
@@ -3075,6 +3111,13 @@ impl PlayState {
                     }
                 }
             }
+        }
+        // Keep the Lua-readable width/height mirror aligned with the current
+        // animation frame (FlxSprite.updateHitbox semantics).
+        for sprite in &self.luaSprites {
+            let (width, height) = sprite.frame_size();
+            self.scriptBridge
+                .set_lua_sprite_dimensions(&sprite.tag, width, height);
         }
     }
 
@@ -3318,6 +3361,7 @@ impl PlayState {
                 ("alpha", ScriptValue::Number(text.alpha as f64)),
                 ("scale", ScriptValue::Number(text.scale as f64)),
                 ("width", ScriptValue::Number(text.width as f64)),
+                ("height", ScriptValue::Number(text.height() as f64)),
                 ("size", ScriptValue::Integer(text.size as i64)),
                 ("visible", ScriptValue::Boolean(text.visible)),
                 ("text", ScriptValue::String(text.text.clone())),
@@ -3339,6 +3383,16 @@ impl PlayState {
                 ("rotation", ScriptValue::Number(icon.rotation as f64)),
                 ("angle", ScriptValue::Number(icon.rotation as f64)),
                 ("visible", ScriptValue::Boolean(icon.visible)),
+                (
+                    "width",
+                    ScriptValue::Number((icon.frameWidth * icon.scale.abs()) as f64),
+                ),
+                (
+                    "height",
+                    ScriptValue::Number((icon.frameHeight * icon.scale.abs()) as f64),
+                ),
+                ("frameWidth", ScriptValue::Number(icon.frameWidth as f64)),
+                ("frameHeight", ScriptValue::Number(icon.frameHeight as f64)),
             ] {
                 properties.insert(format!("{tag}.{property}"), value);
             }
@@ -3394,6 +3448,10 @@ impl PlayState {
                 "offset.y",
                 "scrollFactor.x",
                 "scrollFactor.y",
+                "width",
+                "height",
+                "frameWidth",
+                "frameHeight",
             ] {
                 properties.insert(
                     format!("{}.{}", sprite.tag, property),

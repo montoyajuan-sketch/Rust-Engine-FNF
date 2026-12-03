@@ -49,6 +49,13 @@ pub enum LuaSpriteCommand {
         framerate: f32,
         looped: bool,
     },
+    AddAnimationFrames {
+        tag: String,
+        name: String,
+        frames: Vec<usize>,
+        framerate: f32,
+        looped: bool,
+    },
     PlayAnimation {
         tag: String,
         name: String,
@@ -142,6 +149,10 @@ impl LuaSpriteApi {
                         if let Some(properties) = sprite_properties.as_ref() {
                             let (width, height) = sprite_image_dimensions(image.as_deref());
                             properties.seed_lua_sprite(&tag, x, y, width, height);
+                            let source = image
+                                .as_deref()
+                                .and_then(|value| sprite_image_path(value).ok());
+                            properties.set_lua_sprite_image(&tag, source.as_deref());
                         }
                         if let Ok(mut objects) = objects.lock() {
                             objects.insert(tag.clone());
@@ -180,6 +191,10 @@ impl LuaSpriteApi {
                         if let Some(properties) = sprite_properties.as_ref() {
                             let (width, height) = sprite_image_dimensions(image.as_deref());
                             properties.seed_lua_sprite(&tag, x, y, width, height);
+                            let source = image
+                                .as_deref()
+                                .and_then(|value| sprite_image_path(value).ok());
+                            properties.set_lua_sprite_image(&tag, source.as_deref());
                         }
                         if let Ok(mut objects) = objects.lock() {
                             objects.insert(tag.clone());
@@ -224,6 +239,10 @@ impl LuaSpriteApi {
                     if let Some(properties) = sprite_properties.as_ref() {
                         let (width, height) = sprite_image_dimensions(image.as_deref());
                         properties.set_lua_sprite_dimensions(&tag, width, height);
+                        let source = image
+                            .as_deref()
+                            .and_then(|value| sprite_image_path(value).ok());
+                        properties.set_lua_sprite_image(&tag, source.as_deref());
                     }
                     push_command(
                         &commands,
@@ -357,15 +376,104 @@ impl LuaSpriteApi {
                         prefix,
                         indices,
                         framerate: number_arg(&args, 4).unwrap_or(24.0).max(0.1),
-                        looped: boolean_arg(&args, 5).unwrap_or(true),
+                        looped: boolean_arg(&args, 5).unwrap_or(false),
                     },
                 );
                 Ok(true)
             })?;
             lua.globals()
                 .set("addAnimationByIndices", add_indices.clone())?;
-            lua.globals()
-                .set("luaSpriteAddAnimationByIndices", add_indices)?;
+
+            // Deprecated alias keeps its own signature: the framerate is the
+            // fifth argument and the animation never loops.
+            let commands = Arc::clone(&shared);
+            lua.globals().set(
+                "luaSpriteAddAnimationByIndices",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    let (Some(tag), Some(name), Some(prefix)) = (
+                        string_arg(&args, 0),
+                        string_arg(&args, 1),
+                        string_arg(&args, 2),
+                    ) else {
+                        return Ok(false);
+                    };
+                    let indices = indices_arg(args.get(3));
+                    if indices.is_empty() {
+                        return Ok(false);
+                    }
+                    push_command(
+                        &commands,
+                        LuaSpriteCommand::AddAnimationIndices {
+                            tag: sanitize_tag(&tag),
+                            name,
+                            prefix,
+                            indices,
+                            framerate: number_arg(&args, 4).unwrap_or(24.0).max(0.1),
+                            looped: false,
+                        },
+                    );
+                    Ok(true)
+                })?,
+            )?;
+
+            // Psych's addAnimation uses frame numbers from the loaded atlas,
+            // not a prefix. A nil/invalid list falls back to frame 0.
+            let commands = Arc::clone(&shared);
+            lua.globals().set(
+                "addAnimation",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    let (Some(tag), Some(name)) = (string_arg(&args, 0), string_arg(&args, 1))
+                    else {
+                        return Ok(false);
+                    };
+                    let mut frames = indices_arg(args.get(2));
+                    if frames.is_empty() {
+                        frames.push(0);
+                    }
+                    push_command(
+                        &commands,
+                        LuaSpriteCommand::AddAnimationFrames {
+                            tag: sanitize_tag(&tag),
+                            name,
+                            frames,
+                            framerate: number_arg(&args, 3).unwrap_or(24.0).max(0.1),
+                            looped: boolean_arg(&args, 4).unwrap_or(true),
+                        },
+                    );
+                    Ok(true)
+                })?,
+            )?;
+
+            // Deprecated alias: always loops.
+            let commands = Arc::clone(&shared);
+            lua.globals().set(
+                "addAnimationByIndicesLoop",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    let (Some(tag), Some(name), Some(prefix)) = (
+                        string_arg(&args, 0),
+                        string_arg(&args, 1),
+                        string_arg(&args, 2),
+                    ) else {
+                        return Ok(false);
+                    };
+                    let indices = indices_arg(args.get(3));
+                    if indices.is_empty() {
+                        return Ok(false);
+                    }
+                    push_command(
+                        &commands,
+                        LuaSpriteCommand::AddAnimationIndices {
+                            tag: sanitize_tag(&tag),
+                            name,
+                            prefix,
+                            indices,
+                            framerate: number_arg(&args, 4).unwrap_or(24.0).max(0.1),
+                            looped: true,
+                        },
+                    );
+                    Ok(true)
+                })?,
+            )?;
 
             let commands = Arc::clone(&shared);
             lua.globals().set(
@@ -386,6 +494,11 @@ impl LuaSpriteApi {
                     Ok(())
                 })?,
             )?;
+            // Deprecated alias with the same argument order
+            // (tag, name, forced, reverse, startFrame).
+            if let Ok(play_anim) = lua.globals().get::<mlua::Function>("playAnim") {
+                lua.globals().set("luaSpritePlayAnimation", play_anim)?;
+            }
 
             let commands = Arc::clone(&shared);
             lua.globals().set(
@@ -423,6 +536,9 @@ impl LuaSpriteApi {
                     Ok(())
                 })?,
             )?;
+            if let Ok(set_camera) = lua.globals().get::<mlua::Function>("setObjectCamera") {
+                lua.globals().set("setLuaSpriteCamera", set_camera)?;
+            }
 
             let commands = Arc::clone(&shared);
             let sprite_properties = property_bridge.clone();
@@ -452,6 +568,47 @@ impl LuaSpriteApi {
                         push_command(&commands, LuaSpriteCommand::SetScrollFactor { tag, x, y });
                     }
                     Ok(())
+                })?,
+            )?;
+
+            // Deprecated alias keeps Psych's boolean result.
+            let commands = Arc::clone(&shared);
+            let objects = Arc::clone(&shared_objects);
+            let sprite_properties = property_bridge.clone();
+            lua.globals().set(
+                "setLuaSpriteScrollFactor",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    let (Some(tag), Some(x), Some(y)) = (
+                        string_arg(&args, 0),
+                        number_arg(&args, 1),
+                        number_arg(&args, 2),
+                    ) else {
+                        return Ok(false);
+                    };
+                    let tag = sanitize_tag(&tag);
+                    if !objects
+                        .lock()
+                        .map(|objects| objects.contains(&tag))
+                        .unwrap_or(false)
+                    {
+                        return Ok(false);
+                    }
+                    let x = x.clamp(-1000.0, 1000.0);
+                    let y = y.clamp(-1000.0, 1000.0);
+                    if let Some(properties) = sprite_properties.as_ref() {
+                        properties.set_lua_sprite_property(
+                            &tag,
+                            "scrollFactor.x",
+                            ScriptValue::Number(x as f64),
+                        );
+                        properties.set_lua_sprite_property(
+                            &tag,
+                            "scrollFactor.y",
+                            ScriptValue::Number(y as f64),
+                        );
+                    }
+                    push_command(&commands, LuaSpriteCommand::SetScrollFactor { tag, x, y });
+                    Ok(true)
                 })?,
             )?;
 
@@ -524,6 +681,35 @@ impl LuaSpriteApi {
             )?;
 
             let commands = Arc::clone(&shared);
+            let objects = Arc::clone(&shared_objects);
+            let sprite_properties = property_bridge.clone();
+            lua.globals().set(
+                "scaleLuaSprite",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    let (Some(tag), Some(x), Some(y)) = (
+                        string_arg(&args, 0),
+                        number_arg(&args, 1),
+                        number_arg(&args, 2),
+                    ) else {
+                        return Ok(false);
+                    };
+                    let tag = sanitize_tag(&tag);
+                    if !objects
+                        .lock()
+                        .map(|objects| objects.contains(&tag))
+                        .unwrap_or(false)
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(properties) = sprite_properties.as_ref() {
+                        properties.set_lua_sprite_scale(&tag, x, y);
+                    }
+                    push_command(&commands, LuaSpriteCommand::Scale { tag, x, y });
+                    Ok(true)
+                })?,
+            )?;
+
+            let commands = Arc::clone(&shared);
             let sprite_properties = property_bridge.clone();
             lua.globals().set(
                 "makeGraphic",
@@ -536,8 +722,13 @@ impl LuaSpriteApi {
                         let tag = sanitize_tag(&tag);
                         let width = width.clamp(1.0, 2048.0) as u16;
                         let height = height.clamp(1.0, 2048.0) as u16;
+                        let color = string_arg(&args, 3).unwrap_or_else(|| "FFFFFF".to_string());
                         if let Some(properties) = sprite_properties.as_ref() {
                             properties.set_lua_sprite_dimensions(&tag, width as f32, height as f32);
+                            properties.set_lua_sprite_solid_color(
+                                &tag,
+                                color_to_argb(parse_color(&color)) as i32 as i64,
+                            );
                         }
                         push_command(
                             &commands,
@@ -545,13 +736,16 @@ impl LuaSpriteApi {
                                 tag,
                                 width,
                                 height,
-                                color: string_arg(&args, 3).unwrap_or_else(|| "FFFFFF".to_string()),
+                                color,
                             },
                         );
                     }
                     Ok(())
                 })?,
             )?;
+            if let Ok(make_graphic) = lua.globals().get::<mlua::Function>("makeGraphic") {
+                lua.globals().set("luaSpriteMakeGraphic", make_graphic)?;
+            }
 
             let commands = Arc::clone(&shared);
             let order = Arc::clone(&shared_order);
@@ -903,6 +1097,40 @@ impl LuaSprite {
         if frames.is_empty() {
             return false;
         }
+        self.insert_animation(name, frames, framerate, looped);
+        true
+    }
+
+    /// Psych `addAnimation(obj, name, frames)`: frame numbers index the
+    /// sprite's atlas frame array rather than one animation prefix.
+    pub fn add_animation_frames(
+        &mut self,
+        name: String,
+        frame_indices: &[usize],
+        framerate: f32,
+        looped: bool,
+    ) -> bool {
+        let Some(atlas) = self.atlas.as_ref() else {
+            return false;
+        };
+        let frames = frame_indices
+            .iter()
+            .filter_map(|index| atlas.frame_at(*index).cloned())
+            .collect::<Vec<_>>();
+        if frames.is_empty() {
+            return false;
+        }
+        self.insert_animation(name, frames, framerate, looped);
+        true
+    }
+
+    fn insert_animation(
+        &mut self,
+        name: String,
+        frames: Vec<crate::objects::note_atlas::AtlasFrame>,
+        framerate: f32,
+        looped: bool,
+    ) {
         self.animations.insert(
             name.clone(),
             LuaSpriteAnimation {
@@ -918,7 +1146,6 @@ impl LuaSprite {
         if self.current_animation.is_none() {
             self.play_animation(&name, true, false, 0);
         }
-        true
     }
 
     pub fn play_animation(
@@ -1103,8 +1330,24 @@ impl LuaSprite {
             "scale.y" | "scaleY" => ScriptValue::Number(self.scale_y as f64),
             "scrollFactor.x" => ScriptValue::Number(self.scroll_x as f64),
             "scrollFactor.y" => ScriptValue::Number(self.scroll_y as f64),
+            "frameWidth" => ScriptValue::Number(self.frame_size().0 as f64),
+            "frameHeight" => ScriptValue::Number(self.frame_size().1 as f64),
+            // FlxSprite.updateHitbox sets width/height from frame size * scale.
+            "width" => ScriptValue::Number((self.frame_size().0 * self.scale_x.abs()) as f64),
+            "height" => ScriptValue::Number((self.frame_size().1 * self.scale_y.abs()) as f64),
             _ => ScriptValue::Nil,
         }
+    }
+
+    /// Size of the current animation frame, or of the whole texture when the
+    /// sprite has no active animation.
+    pub fn frame_size(&self) -> (f32, f32) {
+        self.current_animation
+            .as_ref()
+            .and_then(|name| self.animations.get(name))
+            .and_then(|animation| animation.frames.get(animation.frame_index))
+            .map(|frame| (frame.frame_width, frame.frame_height))
+            .unwrap_or((self.texture.width(), self.texture.height()))
     }
 
     pub fn draw(&self, camera: Option<&crate::objects::GameCamera>) {
@@ -1291,7 +1534,7 @@ fn color_to_argb(color: Color) -> u32 {
         | (color.b * 255.0).round() as u32
 }
 
-fn sprite_image_path(image: &str) -> Result<String, String> {
+pub(crate) fn sprite_image_path(image: &str) -> Result<String, String> {
     let image = image.trim().replace('\\', "/");
     if image.is_empty()
         || image.starts_with('/')
@@ -1643,6 +1886,109 @@ mod tests {
         assert!(matches!(
             commands.get(19),
             Some(LuaSpriteCommand::Remove { tag, destroy: true }) if tag == "character"
+        ));
+    }
+
+    #[test]
+    fn deprecated_sprite_aliases_and_frame_list_animations_queue_commands() {
+        let directory = TestDirectory::new();
+        let script_path = directory.0.join("sprite_aliases.lua");
+        fs::write(
+            &script_path,
+            r#"
+                makeAnimatedLuaSprite('sheet', 'characters/bf', 0, 0)
+                addAnimation('sheet', 'custom', {2, 0, 1}, 12, false)
+                addAnimationByIndices('sheet', 'walk', 'BF idle dance', '1,3', 30)
+                addAnimationByIndicesLoop('sheet', 'loop', 'BF idle dance', '0,1')
+                luaSpriteAddAnimationByPrefix('sheet', 'prefix', 'BF idle dance', 12, true)
+                luaSpritePlayAnimation('sheet', 'custom', true)
+                luaSpriteMakeGraphic('sheet', 8, 8, '00FF00')
+                scale_ok = scaleLuaSprite('sheet', 2, 3)
+                scroll_ok = setLuaSpriteScrollFactor('sheet', 0.5, 0)
+                setLuaSpriteCamera('sheet', 'hud')
+            "#,
+        )
+        .unwrap();
+
+        let bridge = LuaPropertyBridge::default();
+        let mut manager = ScriptManager::new(ScriptRuntimeConfig::default());
+        bridge.register_api(&mut manager);
+        let api = LuaSpriteApi::default();
+        api.register_api_with_property_bridge(&mut manager, bridge);
+        assert!(manager.load_script(&script_path).unwrap());
+
+        let script = &manager.scripts()[0];
+        assert_eq!(
+            script.get_global("scale_ok").unwrap(),
+            ScriptValue::Boolean(true)
+        );
+        assert_eq!(
+            script.get_global("scroll_ok").unwrap(),
+            ScriptValue::Boolean(true)
+        );
+
+        let commands = api.take_commands();
+        assert_eq!(commands.len(), 10);
+        assert!(matches!(
+            commands.get(1),
+            Some(LuaSpriteCommand::AddAnimationFrames {
+                tag,
+                name,
+                frames,
+                framerate,
+                looped: false,
+            }) if tag == "sheet" && name == "custom" && frames == &vec![2, 0, 1] && *framerate == 12.0
+        ));
+        assert!(matches!(
+            commands.get(2),
+            Some(LuaSpriteCommand::AddAnimationIndices {
+                tag,
+                name,
+                prefix,
+                indices,
+                framerate,
+                looped: false,
+            }) if tag == "sheet"
+                && name == "walk"
+                && prefix == "BF idle dance"
+                && indices == &vec![1, 3]
+                && *framerate == 30.0
+        ));
+        assert!(matches!(
+            commands.get(3),
+            Some(LuaSpriteCommand::AddAnimationIndices {
+                name,
+                looped: true,
+                framerate,
+                ..
+            }) if name == "loop" && *framerate == 24.0
+        ));
+        assert!(matches!(
+            commands.get(4),
+            Some(LuaSpriteCommand::AddAnimation { name, looped: true, framerate, .. })
+                if name == "prefix" && *framerate == 12.0
+        ));
+        assert!(matches!(
+            commands.get(5),
+            Some(LuaSpriteCommand::PlayAnimation { name, force: true, .. })
+                if name == "custom"
+        ));
+        assert!(matches!(
+            commands.get(6),
+            Some(LuaSpriteCommand::MakeGraphic { width: 8, height: 8, color, .. })
+                if color == "00FF00"
+        ));
+        assert!(matches!(
+            commands.get(7),
+            Some(LuaSpriteCommand::Scale { x, y, .. }) if *x == 2.0 && *y == 3.0
+        ));
+        assert!(matches!(
+            commands.get(8),
+            Some(LuaSpriteCommand::SetScrollFactor { x, y, .. }) if *x == 0.5 && *y == 0.0
+        ));
+        assert!(matches!(
+            commands.get(9),
+            Some(LuaSpriteCommand::SetCamera { camera, .. }) if camera == "hud"
         ));
     }
 

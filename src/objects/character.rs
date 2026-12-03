@@ -693,6 +693,21 @@ impl CharacterSprite {
         }
     }
 
+    /// Current Sparrow frame size in texture pixels, used by Lua's
+    /// getMidpoint/getScreenPosition helpers. FlxAnimate frames are composed
+    /// from several sprites and have no single frame rectangle.
+    pub fn current_frame_size(&self) -> Option<(f32, f32)> {
+        match self
+            .animations
+            .get(&self.current_animation)?
+            .frames
+            .get(self.current_frame)?
+        {
+            CharacterFrame::Sparrow { frame, .. } => Some((frame.frame_width, frame.frame_height)),
+            CharacterFrame::FlxAnimate { .. } => None,
+        }
+    }
+
     pub fn is_animation_finished(&self) -> bool {
         self.animation_finished
     }

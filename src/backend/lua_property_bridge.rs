@@ -5,7 +5,8 @@
 //! has returned to Rust.
 
 use crate::backend::script_runtime::{ScriptManager, ScriptValue};
-use crate::canvas::{CANVAS_HEIGHT, CANVAS_WIDTH};
+use crate::canvas::{CANVAS_HEIGHT, CANVAS_WIDTH, canvas_mouse_position};
+use macroquad::prelude::Image;
 use mlua::{Lua, Value, Variadic};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,9 @@ struct LuaPropertyBridgeState {
     /// while a callback is running, before PlayState drains GPU sprite commands.
     lua_sprite_properties: HashMap<String, ScriptValue>,
     lua_sprite_dimensions: HashMap<String, (f32, f32)>,
+    /// Original image path and solid fill color for getPixelColor.
+    lua_sprite_images: HashMap<String, String>,
+    lua_sprite_solid_colors: HashMap<String, i64>,
     groups: HashMap<String, LuaPropertyGroup>,
     pending_writes: Vec<LuaPropertyWrite>,
     requested_group_indices: HashMap<String, HashSet<usize>>,
@@ -55,6 +59,221 @@ impl LuaPropertyBridge {
                 value.into_lua_value(lua)
             })?;
             lua.globals().set("getProperty", get_property)?;
+
+            // Deprecated tag-scoped aliases from DeprecatedFunctions.hx.
+            let get_sprite_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "getPropertyLuaSprite",
+                lua.create_function(move |lua, (tag, variable): (String, String)| {
+                    let tag = tag.replace('.', "");
+                    let state = get_sprite_shared.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
+                    })?;
+                    if !state.lua_sprite_dimensions.contains_key(&tag) {
+                        return Ok(Value::Nil);
+                    }
+                    let path = format!("{tag}.{variable}");
+                    let value = read_state_value(&state, &path)
+                        .cloned()
+                        .unwrap_or(ScriptValue::Nil);
+                    value.into_lua_value(lua)
+                })?,
+            )?;
+
+            let set_sprite_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "setPropertyLuaSprite",
+                lua.create_function(
+                    move |_lua, (tag, variable, value): (String, String, Value)| {
+                        let tag = tag.replace('.', "");
+                        let path = format!("{tag}.{variable}");
+                        let value = ScriptValue::from_lua_value(value);
+                        let mut state = set_sprite_shared.lock().map_err(|_| {
+                            mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
+                        })?;
+                        if !state.lua_sprite_dimensions.contains_key(&tag) {
+                            return Ok(false);
+                        }
+                        state.properties.insert(path.clone(), value.clone());
+                        state
+                            .lua_sprite_properties
+                            .insert(path.clone(), value.clone());
+                        state.pending_writes.push(LuaPropertyWrite { path, value });
+                        Ok(true)
+                    },
+                )?,
+            )?;
+
+            // FlxObject.getMidpoint: x/y + width/height * 0.5.
+            for (name, horizontal) in [("getMidpointX", true), ("getMidpointY", false)] {
+                let midpoint_shared = Arc::clone(&shared);
+                lua.globals().set(
+                    name,
+                    lua.create_function(move |_lua, variable: String| {
+                        let state = midpoint_shared.lock().map_err(|_| {
+                            mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
+                        })?;
+                        let (position_path, size_property) = if horizontal {
+                            ("x", "width")
+                        } else {
+                            ("y", "height")
+                        };
+                        let Some(position) = object_numeric_value(&state, &variable, position_path)
+                        else {
+                            return Ok(0.0);
+                        };
+                        let size =
+                            object_numeric_value(&state, &variable, size_property).unwrap_or(0.0);
+                        Ok(position + size * 0.5)
+                    })?,
+                )?;
+            }
+
+            // FlxSprite.getGraphicMidpoint includes the render offset.
+            for (name, horizontal) in [
+                ("getGraphicMidpointX", true),
+                ("getGraphicMidpointY", false),
+            ] {
+                let midpoint_shared = Arc::clone(&shared);
+                lua.globals().set(
+                    name,
+                    lua.create_function(move |_lua, variable: String| {
+                        let state = midpoint_shared.lock().map_err(|_| {
+                            mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
+                        })?;
+                        let (position_path, size_property, offset_property) = if horizontal {
+                            ("x", "width", "offset.x")
+                        } else {
+                            ("y", "height", "offset.y")
+                        };
+                        let Some(position) = object_numeric_value(&state, &variable, position_path)
+                        else {
+                            return Ok(0.0);
+                        };
+                        let size =
+                            object_numeric_value(&state, &variable, size_property).unwrap_or(0.0);
+                        let offset =
+                            object_numeric_value(&state, &variable, offset_property).unwrap_or(0.0);
+                        Ok(position - offset + size * 0.5)
+                    })?,
+                )?;
+            }
+
+            // FlxObject.getScreenPosition subtracts camera scroll * scrollFactor.
+            for (name, horizontal) in [("getScreenPositionX", true), ("getScreenPositionY", false)]
+            {
+                let screen_shared = Arc::clone(&shared);
+                lua.globals().set(
+                    name,
+                    lua.create_function(
+                        move |_lua, (variable, camera): (String, Option<String>)| {
+                            let state = screen_shared.lock().map_err(|_| {
+                                mlua::Error::RuntimeError(
+                                    "Lua property bridge lock poisoned".into(),
+                                )
+                            })?;
+                            let (position_path, factor_path, scroll_path) = if horizontal {
+                                ("x", "scrollFactor.x", "camGame.scroll.x")
+                            } else {
+                                ("y", "scrollFactor.y", "camGame.scroll.y")
+                            };
+                            let Some(position) =
+                                object_numeric_value(&state, &variable, position_path)
+                            else {
+                                return Ok(0.0);
+                            };
+                            let factor =
+                                object_numeric_value(&state, &variable, factor_path).unwrap_or(1.0);
+                            let camera = camera.unwrap_or_else(|| "game".to_string());
+                            let is_hud = matches!(
+                                camera.trim().to_ascii_lowercase().as_str(),
+                                "hud" | "camhud"
+                            );
+                            let scroll = if is_hud {
+                                0.0
+                            } else {
+                                read_state_number(&state, scroll_path).unwrap_or(0.0)
+                            };
+                            Ok(position - scroll * factor)
+                        },
+                    )?,
+                )?;
+            }
+
+            let overlap_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "objectsOverlap",
+                lua.create_function(move |_lua, (first, second): (String, String)| {
+                    let state = overlap_shared.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
+                    })?;
+                    let (Some(a), Some(b)) =
+                        (object_rect(&state, &first), object_rect(&state, &second))
+                    else {
+                        return Ok(false);
+                    };
+                    Ok(a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1)
+                })?,
+            )?;
+
+            // Psych's getPixelColor samples the source bitmap, so it only
+            // applies to Lua sprites whose original image is known.
+            let pixel_shared = Arc::clone(&shared);
+            lua.globals().set(
+                "getPixelColor",
+                lua.create_function(
+                    move |_lua, (object, x, y): (String, i64, i64)| -> mlua::Result<i64> {
+                        if x < 0 || y < 0 {
+                            return Ok(0);
+                        }
+                        let tag = object
+                            .split('.')
+                            .next()
+                            .unwrap_or(object.as_str())
+                            .replace('.', "");
+                        let (image, solid) = {
+                            let state = pixel_shared.lock().map_err(|_| {
+                                mlua::Error::RuntimeError(
+                                    "Lua property bridge lock poisoned".into(),
+                                )
+                            })?;
+                            if !state.lua_sprite_dimensions.contains_key(&tag) {
+                                return Ok(0);
+                            }
+                            (
+                                state.lua_sprite_images.get(&tag).cloned(),
+                                state.lua_sprite_solid_colors.get(&tag).copied(),
+                            )
+                        };
+                        if let Some(color) = solid {
+                            return Ok(color);
+                        }
+                        let Some(image) = image else {
+                            return Ok(0);
+                        };
+                        let Ok(bytes) = crate::backend::mod_support::read_asset_bytes(&image)
+                        else {
+                            return Ok(0);
+                        };
+                        if bytes.len() > 16 * 1024 * 1024 {
+                            return Ok(0);
+                        }
+                        let Ok(decoded) = Image::from_file_with_format(&bytes, None) else {
+                            return Ok(0);
+                        };
+                        let (x, y) = (x as u32, y as u32);
+                        if x >= decoded.width as u32 || y >= decoded.height as u32 {
+                            return Ok(0);
+                        }
+                        let color = decoded.get_pixel(x, y);
+                        let argb = ((color.a * 255.0).round() as u32) << 24
+                            | ((color.r * 255.0).round() as u32) << 16
+                            | ((color.g * 255.0).round() as u32) << 8
+                            | (color.b * 255.0).round() as u32;
+                        Ok(argb as i32 as i64)
+                    },
+                )?,
+            )?;
 
             // Psych class access is intentionally allow-listed: Lua mods can read
             // the timing/preferences values they expect without exposing Rust internals.
@@ -203,6 +422,47 @@ impl LuaPropertyBridge {
                     Ok(read_numeric_property(&camera_get_shared, "camFollow.y").unwrap_or(0.0))
                 })?,
             )?;
+
+            // Psych delegates getMouseX/getMouseY to FlxPointer.getScreenPosition.
+            // The window pointer is converted to the fixed canvas, then the
+            // selected camera's offset/zoom is applied.
+            for (name, horizontal) in [("getMouseX", true), ("getMouseY", false)] {
+                let mouse_shared = Arc::clone(&shared);
+                lua.globals().set(
+                    name,
+                    lua.create_function(move |_lua, camera: Option<String>| {
+                        let (mouse_x, mouse_y) = canvas_mouse_position();
+                        let camera = camera.unwrap_or_else(|| "game".to_string());
+                        let camera = camera.trim().to_ascii_lowercase();
+                        let is_hud = matches!(camera.as_str(), "hud" | "camhud");
+                        let (offset_x, offset_y, zoom) = if is_hud {
+                            (
+                                read_numeric_property(&mouse_shared, "camHUD.x").unwrap_or(0.0),
+                                read_numeric_property(&mouse_shared, "camHUD.y").unwrap_or(0.0),
+                                read_numeric_property(&mouse_shared, "camHUD.zoom").unwrap_or(1.0),
+                            )
+                        } else {
+                            (
+                                read_numeric_property(&mouse_shared, "camGame.x").unwrap_or(0.0),
+                                read_numeric_property(&mouse_shared, "camGame.y").unwrap_or(0.0),
+                                read_numeric_property(&mouse_shared, "camGame.zoom").unwrap_or(1.0),
+                            )
+                        };
+                        let zoom = zoom.max(0.0001);
+                        // FlxCamera.initialZoom is 1.0 for the cameras created
+                        // by Psych's PlayState.
+                        let value = if horizontal {
+                            (mouse_x as f64 - offset_x + 0.5 * (CANVAS_WIDTH as f64) * (zoom - 1.0))
+                                / zoom
+                        } else {
+                            (mouse_y as f64 - offset_y
+                                + 0.5 * (CANVAS_HEIGHT as f64) * (zoom - 1.0))
+                                / zoom
+                        };
+                        Ok(value)
+                    })?,
+                )?;
+            }
 
             let camera_set_shared = Arc::clone(&shared);
             lua.globals().set(
@@ -439,6 +699,32 @@ impl LuaPropertyBridge {
         }
     }
 
+    /// Records the source image backing a Lua sprite so getPixelColor can
+    /// sample it synchronously while a script callback is running.
+    pub fn set_lua_sprite_image(&self, tag: &str, image: Option<&str>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.lua_sprite_solid_colors.remove(tag);
+            match image {
+                Some(image) => {
+                    state
+                        .lua_sprite_images
+                        .insert(tag.to_string(), image.to_string());
+                }
+                None => {
+                    state.lua_sprite_images.remove(tag);
+                }
+            }
+        }
+    }
+
+    /// makeGraphic fills every pixel with the same ARGB color.
+    pub fn set_lua_sprite_solid_color(&self, tag: &str, color: i64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.lua_sprite_images.remove(tag);
+            state.lua_sprite_solid_colors.insert(tag.to_string(), color);
+        }
+    }
+
     pub fn set_lua_sprite_graphic_size(&self, tag: &str, width: f32, height: f32) {
         if width <= 0.0 && height <= 0.0 {
             return;
@@ -523,6 +809,8 @@ impl LuaPropertyBridge {
                 .lua_sprite_properties
                 .retain(|path, _| !path.starts_with(&prefix));
             state.lua_sprite_dimensions.remove(tag);
+            state.lua_sprite_images.remove(tag);
+            state.lua_sprite_solid_colors.remove(tag);
         }
     }
 
@@ -530,6 +818,8 @@ impl LuaPropertyBridge {
         if let Ok(mut state) = self.state.lock() {
             state.lua_sprite_properties.clear();
             state.lua_sprite_dimensions.clear();
+            state.lua_sprite_images.clear();
+            state.lua_sprite_solid_colors.clear();
         }
     }
 
@@ -634,6 +924,65 @@ fn character_group_path(role: &str, axis: &str) -> String {
         _ => "boyfriendGroup",
     };
     format!("{group}.{axis}")
+}
+
+fn read_state_value<'a>(state: &'a LuaPropertyBridgeState, path: &str) -> Option<&'a ScriptValue> {
+    state
+        .properties
+        .get(path)
+        .or_else(|| state.lua_sprite_properties.get(path))
+}
+
+fn script_numeric(value: &ScriptValue) -> Option<f64> {
+    match value {
+        ScriptValue::Integer(value) => Some(*value as f64),
+        ScriptValue::Number(value) if value.is_finite() => Some(*value),
+        _ => None,
+    }
+}
+
+fn read_state_number(state: &LuaPropertyBridgeState, path: &str) -> Option<f64> {
+    read_state_value(state, path).and_then(script_numeric)
+}
+
+/// Reads a numeric property of a named PlayState object or Lua sprite.
+/// Lua sprite dimensions come from the frame size and scale mirror so the
+/// helpers stay correct inside the same callback that changed the scale.
+fn object_numeric_value(
+    state: &LuaPropertyBridgeState,
+    variable: &str,
+    property: &str,
+) -> Option<f64> {
+    let tag = variable.split('.').next()?.replace('.', "");
+    if matches!(property, "width" | "height")
+        && let Some((width, height)) = state.lua_sprite_dimensions.get(&tag).copied()
+    {
+        let scale_path = if property == "width" {
+            format!("{tag}.scale.x")
+        } else {
+            format!("{tag}.scale.y")
+        };
+        let scale = read_state_number(state, &scale_path)
+            .unwrap_or(1.0)
+            .abs()
+            .max(0.0001);
+        return Some(if property == "width" {
+            width as f64 * scale
+        } else {
+            height as f64 * scale
+        });
+    }
+    let path = format!("{variable}.{property}");
+    read_state_number(state, &path)
+}
+
+fn object_rect(state: &LuaPropertyBridgeState, variable: &str) -> Option<(f64, f64, f64, f64)> {
+    Some((
+        object_numeric_value(state, variable, "x")?,
+        object_numeric_value(state, variable, "y")?,
+        object_numeric_value(state, variable, "width").unwrap_or(0.0),
+        object_numeric_value(state, variable, "height").unwrap_or(0.0),
+    ))
 }
 
 fn read_numeric_property(shared: &Arc<Mutex<LuaPropertyBridgeState>>, path: &str) -> Option<f64> {
@@ -927,6 +1276,86 @@ mod tests {
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].path, "health");
         assert_eq!(writes[0].value, ScriptValue::Number(1.75));
+    }
+
+    #[test]
+    fn object_geometry_helpers_match_flxobject_and_flxsprite() {
+        let directory = TestDirectory::new();
+        let script_path = directory.0.join("geometry.lua");
+        fs::write(
+            &script_path,
+            r#"
+                mid_x = getMidpointX('dad')
+                mid_y = getMidpointY('dad')
+                graphic_x = getGraphicMidpointX('sprite')
+                screen_x = getScreenPositionX('dad', 'game')
+                screen_hud = getScreenPositionX('dad', 'hud')
+                touching = objectsOverlap('dad', 'sprite')
+                separated = objectsOverlap('dad', 'gf')
+                missing = getMidpointX('nope')
+                deprecated_x = getPropertyLuaSprite('sprite', 'x')
+                deprecated_set = setPropertyLuaSprite('sprite', 'x', 140)
+                deprecated_after = getPropertyLuaSprite('sprite', 'x')
+            "#,
+        )
+        .unwrap();
+
+        let bridge = LuaPropertyBridge::default();
+        bridge.seed_lua_sprite("sprite", 120.0, 100.0, 40.0, 40.0);
+        bridge.set_lua_sprite_property("sprite", "offset.x", ScriptValue::Number(5.0));
+        bridge.update_snapshot(HashMap::from([
+            ("dad.x".into(), ScriptValue::Number(100.0)),
+            ("dad.y".into(), ScriptValue::Number(100.0)),
+            ("dad.width".into(), ScriptValue::Number(50.0)),
+            ("dad.height".into(), ScriptValue::Number(80.0)),
+            ("gf.x".into(), ScriptValue::Number(500.0)),
+            ("gf.y".into(), ScriptValue::Number(100.0)),
+            ("gf.width".into(), ScriptValue::Number(50.0)),
+            ("gf.height".into(), ScriptValue::Number(80.0)),
+            ("camGame.scroll.x".into(), ScriptValue::Number(10.0)),
+        ]));
+        let mut manager = ScriptManager::new(ScriptRuntimeConfig::default());
+        bridge.register_api(&mut manager);
+
+        manager.load_script(&script_path).unwrap();
+        let script = &manager.scripts()[0];
+        for (name, expected) in [
+            ("mid_x", 125.0),
+            ("mid_y", 140.0),
+            ("graphic_x", 135.0),
+            ("screen_x", 90.0),
+            ("screen_hud", 100.0),
+            ("missing", 0.0),
+            ("deprecated_x", 120.0),
+            ("deprecated_after", 140.0),
+        ] {
+            let value = script.get_global(name).unwrap();
+            let actual = match value {
+                ScriptValue::Number(value) => value,
+                ScriptValue::Integer(value) => value as f64,
+                other => panic!("{name} returned {other:?}"),
+            };
+            assert!((actual - expected).abs() < 0.0001, "{name}: {actual}");
+        }
+        assert_eq!(
+            script.get_global("touching").unwrap(),
+            ScriptValue::Boolean(true)
+        );
+        assert_eq!(
+            script.get_global("separated").unwrap(),
+            ScriptValue::Boolean(false)
+        );
+        assert_eq!(
+            script.get_global("deprecated_set").unwrap(),
+            ScriptValue::Boolean(true)
+        );
+
+        let writes = bridge.take_writes();
+        let write = writes
+            .iter()
+            .find(|write| write.path == "sprite.x")
+            .expect("deprecated setter should queue sprite.x");
+        assert_eq!(write.value, ScriptValue::Integer(140));
     }
 
     #[test]

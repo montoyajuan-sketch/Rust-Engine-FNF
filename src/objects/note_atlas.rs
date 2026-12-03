@@ -154,6 +154,12 @@ impl NoteAtlas {
         self.frames_by_prefix(prefix).into_iter().nth(index)
     }
 
+    /// Returns a frame by its position in the atlas frame array. Psych's
+    /// `addAnimation(obj, name, frames)` uses these zero-based indices.
+    pub fn frame_at(&self, index: usize) -> Option<&AtlasFrame> {
+        self.frames.get(index)
+    }
+
     /// Returns the animation prefix of the first frame in a Sparrow atlas.
     pub fn first_prefix(&self) -> Option<String> {
         self.frames.first().map(|frame| {

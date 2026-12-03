@@ -5,6 +5,7 @@ pub mod lua_gameplay;
 pub mod lua_input;
 pub mod lua_property_bridge;
 pub mod lua_rust;
+pub mod lua_save;
 pub mod lua_scheduler;
 pub mod lua_sprite;
 pub mod lua_substate;

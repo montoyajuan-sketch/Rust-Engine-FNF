@@ -126,6 +126,21 @@ impl LuaInputApi {
                     })?,
                 )?;
             }
+            for (name, query) in [
+                ("mouseClicked", KeyQuery::JustPressed),
+                ("mousePressed", KeyQuery::Pressed),
+                ("mouseReleased", KeyQuery::Released),
+            ] {
+                lua.globals().set(
+                    name,
+                    lua.create_function(move |_lua, button: Option<String>| {
+                        Ok(query_mouse_button(
+                            &button.unwrap_or_else(|| "left".to_string()),
+                            query,
+                        ))
+                    })?,
+                )?;
+            }
             Ok(())
         });
     }
@@ -145,6 +160,19 @@ impl LuaInputApi {
 
 fn query_key(name: &str, query: KeyQuery) -> bool {
     key_code_from_name(name).is_some_and(|key| query_key_code(key, query))
+}
+
+fn query_mouse_button(name: &str, query: KeyQuery) -> bool {
+    let button = match name.trim().to_ascii_lowercase().as_str() {
+        "middle" => MouseButton::Middle,
+        "right" => MouseButton::Right,
+        _ => MouseButton::Left,
+    };
+    match query {
+        KeyQuery::JustPressed => is_mouse_button_pressed(button),
+        KeyQuery::Pressed => is_mouse_button_down(button),
+        KeyQuery::Released => is_mouse_button_released(button),
+    }
 }
 
 fn query_key_code(key: KeyCode, query: KeyQuery) -> bool {

@@ -3,7 +3,7 @@
 //! All game coordinates are authored in Psych's 16:9 space. The viewport
 //! expands or letterboxes when the OS window is resized, without changing
 //! gameplay coordinates or stretching sprites.
-use macroquad::prelude::{Camera2D, Rect, screen_height, screen_width, set_camera};
+use macroquad::prelude::{Camera2D, Rect, mouse_position, screen_height, screen_width, set_camera};
 
 pub const CANVAS_WIDTH: f32 = 1280.0;
 pub const CANVAS_HEIGHT: f32 = 720.0;
@@ -21,6 +21,18 @@ pub fn viewport_for(screen_w: f32, screen_h: f32) -> (i32, i32, i32, i32) {
 
 pub fn current_viewport() -> (i32, i32, i32, i32) {
     viewport_for(screen_width(), screen_height())
+}
+
+/// Converts the OS pointer position into the fixed 1280x720 game canvas.
+pub fn canvas_mouse_position() -> (f32, f32) {
+    let (view_x, view_y, view_width, view_height) = current_viewport();
+    let (mouse_x, mouse_y) = mouse_position();
+    let scale_x = CANVAS_WIDTH / view_width.max(1) as f32;
+    let scale_y = CANVAS_HEIGHT / view_height.max(1) as f32;
+    (
+        (mouse_x - view_x as f32) * scale_x,
+        (mouse_y - view_y as f32) * scale_y,
+    )
 }
 
 pub fn apply_viewport(camera: &mut Camera2D) {

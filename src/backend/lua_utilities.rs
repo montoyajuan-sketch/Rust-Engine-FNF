@@ -126,6 +126,21 @@ pub fn register_api(manager: &mut ScriptManager) {
             })?,
         )?;
 
+        // FlxRandom.bool(chance): true when the roll is below the percentage.
+        lua.globals().set(
+            "getRandomBool",
+            lua.create_function(|_lua, chance: Option<f64>| {
+                let chance = chance.unwrap_or(50.0);
+                if chance > 100.0 {
+                    return Ok(true);
+                }
+                if chance <= 0.0 {
+                    return Ok(false);
+                }
+                Ok((macroquad::rand::gen_range(0.0_f32, 100.0) as f64) < chance)
+            })?,
+        )?;
+
         lua.globals().set(
             "debugPrint",
             lua.create_function(|_lua, args: Variadic<Value>| {
@@ -203,8 +218,128 @@ pub fn register_api(manager: &mut ScriptManager) {
             })?,
         )?;
 
+        // Psych 1.0.4 ExtraFunctions.hx file helpers. Non-absolute paths
+        // resolve through the same mods-then-assets order as getTextFromFile.
+        lua.globals().set(
+            "checkFileExists",
+            lua.create_function(|_lua, args: Variadic<Value>| {
+                let Some(path) = args.first().and_then(value_string) else {
+                    return Ok(false);
+                };
+                let absolute = matches!(args.get(1), Some(Value::Boolean(true)));
+                if absolute {
+                    return Ok(std::path::Path::new(path.trim()).is_file());
+                }
+                Ok(resolve_mod_file(&path, false).is_some())
+            })?,
+        )?;
+
+        lua.globals().set(
+            "deleteFile",
+            lua.create_function(|_lua, args: Variadic<Value>| {
+                let Some(path) = args.first().and_then(value_string) else {
+                    return Ok(false);
+                };
+                let ignore_mod_folders = matches!(args.get(1), Some(Value::Boolean(true)));
+                let absolute = matches!(args.get(2), Some(Value::Boolean(true)));
+                let target = if absolute {
+                    let path = std::path::PathBuf::from(path.trim());
+                    path.is_file().then_some(path)
+                } else {
+                    let Some(relative) = safe_mod_relative_path(&path) else {
+                        return Ok(false);
+                    };
+                    resolve_mod_file_relative(&relative, ignore_mod_folders)
+                };
+                Ok(target.is_some_and(|path| std::fs::remove_file(path).is_ok()))
+            })?,
+        )?;
+
+        lua.globals().set(
+            "directoryFileList",
+            lua.create_function(|lua, folder: String| {
+                let table = lua.create_table()?;
+                let folder = folder.trim();
+                if folder.is_empty() {
+                    return Ok(table);
+                }
+                let Ok(entries) = std::fs::read_dir(folder) else {
+                    return Ok(table);
+                };
+                let mut names = entries
+                    .filter_map(|entry| entry.ok())
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .filter(|name| !name.is_empty() && name.len() <= 512)
+                    .collect::<Vec<_>>();
+                names.sort();
+                names.dedup();
+                for (index, name) in names.into_iter().take(4096).enumerate() {
+                    table.set(index + 1, name)?;
+                }
+                Ok(table)
+            })?,
+        )?;
+
+        // Psych 1.0.4 ExtraFunctions.hx string tools.
+        lua.globals().set(
+            "stringStartsWith",
+            lua.create_function(|_lua, (text, prefix): (String, String)| {
+                Ok(text.starts_with(&prefix))
+            })?,
+        )?;
+        lua.globals().set(
+            "stringEndsWith",
+            lua.create_function(|_lua, (text, suffix): (String, String)| {
+                Ok(text.ends_with(&suffix))
+            })?,
+        )?;
+        lua.globals().set(
+            "stringSplit",
+            lua.create_function(|lua, (text, separator): (String, Option<String>)| {
+                let table = lua.create_table()?;
+                for (index, part) in split_string(&text, separator.as_deref().unwrap_or(""))
+                    .into_iter()
+                    .enumerate()
+                {
+                    table.set(index + 1, part)?;
+                }
+                Ok(table)
+            })?,
+        )?;
+        lua.globals().set(
+            "stringTrim",
+            lua.create_function(|_lua, text: String| Ok(text.trim().to_string()))?,
+        )?;
+
         Ok(())
     });
+}
+
+fn split_string(text: &str, separator: &str) -> Vec<String> {
+    if separator.is_empty() {
+        return text
+            .chars()
+            .map(|character| character.to_string())
+            .collect();
+    }
+    text.split(separator)
+        .map(str::to_string)
+        .collect::<Vec<_>>()
+}
+
+fn resolve_mod_file(path: &str, ignore_mods: bool) -> Option<PathBuf> {
+    let relative = safe_mod_relative_path(path)?;
+    resolve_mod_file_relative(&relative, ignore_mods)
+}
+
+fn resolve_mod_file_relative(relative: &PathBuf, ignore_mods: bool) -> Option<PathBuf> {
+    let root = std::env::current_dir().ok()?;
+    let mut candidates = Vec::with_capacity(2);
+    if !ignore_mods {
+        candidates.push(root.join("mods").join(relative));
+    }
+    candidates.push(root.join("assets").join(relative));
+    candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
 fn value_string(value: &Value) -> Option<String> {
@@ -316,6 +451,17 @@ mod tests {
                 assert(random(0, 10) >= 0 and random(0, 10) < 10)
                 assert(getRandomInt(2, 2) == 2)
                 assert(getRandomFloat(3, 3) == 3)
+                assert(getRandomBool(100) == true)
+                assert(getRandomBool(0) == false)
+                assert(stringStartsWith('hello world', 'hello'))
+                assert(not stringStartsWith('hello world', 'world'))
+                assert(stringEndsWith('hello world', 'world'))
+                assert(not stringEndsWith('hello world', 'hello'))
+                local parts = stringSplit('a,b,,c', ',')
+                assert(#parts == 4 and parts[1] == 'a' and parts[3] == '' and parts[4] == 'c')
+                local characters = stringSplit('abc', '')
+                assert(#characters == 3 and characters[2] == 'b')
+                assert(stringTrim('  hi  ') == 'hi')
                 debugPrint('hello from lua')
             "#,
         )
