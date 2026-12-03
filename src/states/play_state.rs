@@ -412,6 +412,31 @@ fn psych_song_path(name: &str) -> String {
     name.trim().to_lowercase().replace([' ', '_'], "-")
 }
 
+/// Psych's Paths.formatToSongPath replaces `[~&;:<>#\s]` with dashes, drops
+/// `[.,'"%?!]`, trims and lowercases. Used by Difficulty.getFilePath().
+fn psych_format_to_song_path(value: &str) -> String {
+    let mut formatted = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_whitespace() || matches!(character, '~' | '&' | ';' | ':' | '<' | '>' | '#')
+        {
+            formatted.push('-');
+        } else if !matches!(character, '.' | ',' | '\'' | '"' | '%' | '?' | '!') {
+            formatted.push(character);
+        }
+    }
+    formatted.trim().to_lowercase()
+}
+
+/// Psych's Difficulty.getFilePath(): the chart suffix for the current
+/// difficulty. Normal is the un-suffixed chart.
+fn psych_difficulty_path(difficulty_name: &str) -> String {
+    if difficulty_name.trim().eq_ignore_ascii_case("Normal") {
+        String::new()
+    } else {
+        format!("-{}", psych_format_to_song_path(difficulty_name))
+    }
+}
+
 fn psych_build_target() -> &'static str {
     match std::env::consts::OS {
         "macos" => "mac",
@@ -2302,6 +2327,14 @@ impl PlayState {
                 ScriptValue::String(self.difficultyName.clone()),
             ),
             (
+                "difficultyNameTranslation".to_string(),
+                ScriptValue::String(self.difficultyName.clone()),
+            ),
+            (
+                "difficultyPath".to_string(),
+                ScriptValue::String(psych_difficulty_path(&self.difficultyName)),
+            ),
+            (
                 "isStoryMode".to_string(),
                 ScriptValue::Boolean(self.isStoryMode),
             ),
@@ -3788,6 +3821,14 @@ impl PlayState {
             (
                 "difficultyName",
                 ScriptValue::String(self.difficultyName.clone()),
+            ),
+            (
+                "difficultyNameTranslation",
+                ScriptValue::String(self.difficultyName.clone()),
+            ),
+            (
+                "difficultyPath",
+                ScriptValue::String(psych_difficulty_path(&self.difficultyName)),
             ),
             ("sawbladesMode", ScriptValue::Boolean(self.sawbladesMode)),
             ("pendulumMode", ScriptValue::Boolean(self.pendulumMode)),
@@ -12326,20 +12367,34 @@ mod tests {
         lua_font_asset_path, ms_popup_color, note_time_prefix_len, online_is_local_note,
         online_note_strum_side, opponent_side_alpha, parse_event_bool, parse_event_number,
         parse_screen_shake_pair, parse_strum_tween_target, psych_botplay_note_ready,
-        psych_decimal_step_at_position, psych_health_after_hit, psych_health_after_miss,
-        psych_health_after_opponent_drain, psych_health_icon_beat_rotation,
-        psych_health_icon_frames, psych_note_skin_postfix, psych_note_strum_side,
-        psych_scroll_speed, psych_song_path, psych_splash_skin_postfix, psych_step_at_position,
-        ratingNameForPercent, rendered_notes_hud_text, resolve_lua_tween_target, score_hud_text,
-        script_function_stop, set_bar_background_script_property, set_bar_script_property,
-        smooth_health_step, time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text,
-        time_bar_text, translate_psych_shader_source, translate_psych_shader_source_for,
-        trim_receptor_effects, visible_note_range,
+        psych_decimal_step_at_position, psych_difficulty_path, psych_health_after_hit,
+        psych_health_after_miss, psych_health_after_opponent_drain,
+        psych_health_icon_beat_rotation, psych_health_icon_frames, psych_note_skin_postfix,
+        psych_note_strum_side, psych_scroll_speed, psych_song_path, psych_splash_skin_postfix,
+        psych_step_at_position, ratingNameForPercent, rendered_notes_hud_text,
+        resolve_lua_tween_target, score_hud_text, script_function_stop,
+        set_bar_background_script_property, set_bar_script_property, smooth_health_step,
+        time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text, time_bar_text,
+        translate_psych_shader_source, translate_psych_shader_source_for, trim_receptor_effects,
+        visible_note_range,
     };
     use crate::backend::BpmChange;
     use crate::backend::song::ChartNote;
     use crate::objects::note::Note;
     use macroquad::prelude::{Color, LIME, ORANGE, RED, WHITE, YELLOW};
+
+    #[test]
+    fn psych_difficulty_path_matches_psych_suffix_formatting() {
+        assert_eq!(psych_difficulty_path("Normal"), "");
+        assert_eq!(psych_difficulty_path("normal"), "");
+        assert_eq!(psych_difficulty_path("Hard"), "-hard");
+        assert_eq!(psych_difficulty_path("Erect"), "-erect");
+        assert_eq!(psych_difficulty_path("Weird Name!"), "-weird-name");
+        assert_eq!(psych_difficulty_path("Foo.Bar"), "-foobar");
+        // Paths.formatToSongPath turns whitespace into dashes before trimming,
+        // so a trailing space survives as a trailing dash (as in Psych).
+        assert_eq!(psych_difficulty_path("Easy "), "-easy-");
+    }
 
     #[test]
     fn psych_vcr_shader_varyings_are_initialized_inside_main() {
