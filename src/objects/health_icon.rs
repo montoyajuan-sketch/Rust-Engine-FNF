@@ -22,10 +22,13 @@ pub struct HealthIcon {
     pub alpha: f32,
     pub visible: bool,
     pub antialiasing: bool,
+    /// FlxSprite.flipX. Psych's player icon also flips its animation frames,
+    /// so the final draw combines both flags.
+    pub flip_x: bool,
 }
 
 impl HealthIcon {
-    pub async fn new(char: &str, is_player: bool, antialiasing: bool) -> Self {
+    pub fn new(char: &str, is_player: bool, antialiasing: bool) -> Self {
         let mut icon = Self {
             sprTracker: None,
             isPlayer: is_player,
@@ -43,9 +46,10 @@ impl HealthIcon {
             alpha: 1.0,
             visible: true,
             antialiasing,
+            flip_x: false,
         };
 
-        icon.changeIcon(char).await;
+        icon.changeIcon(char);
         icon
     }
 
@@ -60,7 +64,9 @@ impl HealthIcon {
         .any(|path| mod_support::resolve_asset_path(path).exists())
     }
 
-    pub async fn changeIcon(&mut self, character: &str) {
+    /// Synchronous so Psych's `callMethod('iconP1.changeIcon', ...)` can run
+    /// from a Lua callback without waiting on an async texture load.
+    pub fn changeIcon(&mut self, character: &str) {
         if self.char == character && self.texture.is_some() {
             return;
         }
@@ -76,20 +82,28 @@ impl HealthIcon {
 
         self.texture = None;
         for candidate in candidates {
-            if let Ok(texture) = mod_support::load_texture(&candidate).await {
-                texture.set_filter(if character.ends_with("-pixel") || !self.antialiasing {
-                    FilterMode::Nearest
-                } else {
-                    FilterMode::Linear
-                });
-                let frame_count = (texture.width() / texture.height()).round().max(1.0);
-                self.frameWidth = texture.width() / frame_count;
-                self.frameHeight = texture.height();
-                self.iconOffsets[0] = (self.frameWidth - 150.0) / frame_count;
-                self.iconOffsets[1] = (self.frameHeight - 150.0) / frame_count;
-                self.texture = Some(texture);
-                break;
+            let Ok(bytes) = mod_support::read_asset_bytes(&candidate) else {
+                continue;
+            };
+            if bytes.len() > 16 * 1024 * 1024 {
+                continue;
             }
+            let Ok(image) = Image::from_file_with_format(&bytes, None) else {
+                continue;
+            };
+            let texture = Texture2D::from_image(&image);
+            texture.set_filter(if character.ends_with("-pixel") || !self.antialiasing {
+                FilterMode::Nearest
+            } else {
+                FilterMode::Linear
+            });
+            let frame_count = (texture.width() / texture.height()).round().max(1.0);
+            self.frameWidth = texture.width() / frame_count;
+            self.frameHeight = texture.height();
+            self.iconOffsets[0] = (self.frameWidth - 150.0) / frame_count;
+            self.iconOffsets[1] = (self.frameHeight - 150.0) / frame_count;
+            self.texture = Some(texture);
+            break;
         }
 
         self.currentFrame = 0;
@@ -185,7 +199,7 @@ impl HealthIcon {
                     dest_size: Some(size),
                     source: Some(source),
                     rotation: self.rotation,
-                    flip_x: self.isPlayer,
+                    flip_x: self.isPlayer ^ self.flip_x,
                     ..Default::default()
                 },
             );

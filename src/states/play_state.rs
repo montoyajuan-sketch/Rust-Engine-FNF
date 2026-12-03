@@ -22,7 +22,9 @@ use crate::backend::lua_gameplay::{
     LuaGameplayApi, LuaGameplayCommand, LuaSoundState, psych_sound_tag,
 };
 use crate::backend::lua_input::LuaInputApi;
-use crate::backend::lua_property_bridge::{LuaPropertyBridge, LuaPropertyGroup, LuaPropertyWrite};
+use crate::backend::lua_property_bridge::{
+    LuaMethodCall, LuaPropertyBridge, LuaPropertyGroup, LuaPropertyWrite,
+};
 use crate::backend::lua_rust::{LuaRustApi, LuaRustCommand};
 use crate::backend::lua_save::LuaSaveApi;
 use crate::backend::lua_scheduler::{
@@ -467,6 +469,13 @@ fn script_number(value: &ScriptValue) -> Option<f32> {
     match value {
         ScriptValue::Integer(value) => Some(*value as f32),
         ScriptValue::Number(value) if value.is_finite() => Some(*value as f32),
+        _ => None,
+    }
+}
+
+fn script_string(value: &ScriptValue) -> Option<String> {
+    match value {
+        ScriptValue::String(value) => Some(value.clone()),
         _ => None,
     }
 }
@@ -1948,12 +1957,12 @@ impl PlayState {
 
         let mut healthBar = Bar::new("healthBar", 0.0, 2.0, false, "", "").await;
         let mut timeBar = Bar::new("timeBar", 0.0, 1.0, true, "", "").await;
-        let iconP1 = HealthIcon::new(boyfriend_icon, true, ClientPrefs.data.antialiasing).await;
-        let iconP2 = HealthIcon::new(opponent_icon, false, ClientPrefs.data.antialiasing).await;
+        let iconP1 = HealthIcon::new(boyfriend_icon, true, ClientPrefs.data.antialiasing);
+        let iconP2 = HealthIcon::new(opponent_icon, false, ClientPrefs.data.antialiasing);
         // Psych-compatible extra icon slots. They mirror the two main character
         // icons but stay hidden unless a mod explicitly enables iconP3/iconP4.
-        let mut iconP3 = HealthIcon::new(boyfriend_icon, true, ClientPrefs.data.antialiasing).await;
-        let mut iconP4 = HealthIcon::new(opponent_icon, false, ClientPrefs.data.antialiasing).await;
+        let mut iconP3 = HealthIcon::new(boyfriend_icon, true, ClientPrefs.data.antialiasing);
+        let mut iconP4 = HealthIcon::new(opponent_icon, false, ClientPrefs.data.antialiasing);
         iconP3.visible = false;
         iconP4.visible = false;
 
@@ -3159,6 +3168,11 @@ impl PlayState {
                     icon.visible = value;
                 }
             }
+            "flipX" | "flip_x" => {
+                if let Some(value) = script_boolean(value) {
+                    icon.flip_x = value;
+                }
+            }
             _ => {}
         }
     }
@@ -4042,6 +4056,7 @@ impl PlayState {
                 ("rotation", ScriptValue::Number(icon.rotation as f64)),
                 ("angle", ScriptValue::Number(icon.rotation as f64)),
                 ("visible", ScriptValue::Boolean(icon.visible)),
+                ("flipX", ScriptValue::Boolean(icon.flip_x)),
                 (
                     "width",
                     ScriptValue::Number((icon.frameWidth * icon.scale.abs()) as f64),
@@ -4820,6 +4835,161 @@ impl PlayState {
     fn apply_script_property_writes(&mut self) {
         for write in self.scriptBridge.take_writes() {
             self.apply_script_property_write(write);
+        }
+        self.apply_lua_method_calls();
+    }
+
+    fn apply_lua_method_calls(&mut self) {
+        for call in self.scriptBridge.take_method_calls() {
+            self.apply_lua_method_call(call);
+        }
+    }
+
+    /// Maps Psych's reflection `callMethod` onto the engine objects that have
+    /// real behavior here. Unsupported methods stay a no-op, matching a
+    /// `Reflect.callMethod` that resolves to null.
+    fn apply_lua_method_call(&mut self, call: LuaMethodCall) {
+        let target = call.target.trim();
+        let target_lower = target.to_ascii_lowercase();
+        let method = call.method.trim().to_ascii_lowercase();
+
+        if let Some(sprite) = self
+            .luaSprites
+            .iter_mut()
+            .find(|sprite| sprite.tag.eq_ignore_ascii_case(target))
+        {
+            if method == "playanim" || method == "play_animation" {
+                let Some(name) = call.args.first().and_then(script_string) else {
+                    return;
+                };
+                let force = call.args.get(1).and_then(script_boolean).unwrap_or(false);
+                let reverse = call.args.get(2).and_then(script_boolean).unwrap_or(false);
+                let start_frame = call
+                    .args
+                    .get(3)
+                    .and_then(script_number)
+                    .unwrap_or(0.0)
+                    .max(0.0) as usize;
+                sprite.play_animation(&name, force, reverse, start_frame);
+            }
+            return;
+        }
+
+        match target_lower.as_str() {
+            "iconp1" | "iconp2" | "iconp3" | "iconp4" => {
+                if method != "changeicon" {
+                    return;
+                }
+                let Some(character) = call.args.first().and_then(script_string) else {
+                    return;
+                };
+                let icon = match target_lower.as_str() {
+                    "iconp1" => &mut self.iconP1,
+                    "iconp2" => &mut self.iconP2,
+                    "iconp3" => &mut self.iconP3,
+                    _ => &mut self.iconP4,
+                };
+                icon.changeIcon(&character);
+            }
+            "boyfriend" | "bf" | "player" | "dad" | "opponent" | "gf" | "girlfriend" => {
+                let character = match target_lower.as_str() {
+                    "dad" | "opponent" => "dad",
+                    "gf" | "girlfriend" => "gf",
+                    _ => "boyfriend",
+                };
+                match method.as_str() {
+                    "playanim" => {
+                        let Some(animation) = call.args.first().and_then(script_string) else {
+                            return;
+                        };
+                        let force = call.args.get(1).and_then(script_boolean).unwrap_or(false);
+                        self.scriptGameplayApi.push_command(
+                            LuaGameplayCommand::CharacterPlayAnim {
+                                character: character.to_string(),
+                                animation,
+                                force,
+                            },
+                        );
+                    }
+                    "dance" => {
+                        self.scriptGameplayApi
+                            .push_command(LuaGameplayCommand::CharacterDance {
+                                character: character.to_string(),
+                            });
+                    }
+                    "addoffset" => {
+                        let (Some(animation), Some(x)) = (
+                            call.args.first().and_then(script_string),
+                            call.args.get(1).and_then(script_number),
+                        ) else {
+                            return;
+                        };
+                        let y = call.args.get(2).and_then(script_number).unwrap_or(0.0);
+                        self.scriptGameplayApi
+                            .push_command(LuaGameplayCommand::AddOffset {
+                                object: character.to_string(),
+                                animation,
+                                x,
+                                y,
+                            });
+                    }
+                    _ => {}
+                }
+            }
+            "camgame" | "game" | "camera" | "camhud" | "hud" | "camother" => {
+                let camera = match target_lower.as_str() {
+                    "camhud" | "hud" => "hud",
+                    "camother" => "other",
+                    _ => "game",
+                };
+                match method.as_str() {
+                    "shake" => {
+                        let intensity = call.args.first().and_then(script_number).unwrap_or(0.0);
+                        let duration = call.args.get(1).and_then(script_number).unwrap_or(0.0);
+                        self.scriptGameplayApi
+                            .push_command(LuaGameplayCommand::CameraShake {
+                                camera: camera.to_string(),
+                                intensity,
+                                duration,
+                            });
+                    }
+                    "flash" => {
+                        let color = call
+                            .args
+                            .first()
+                            .and_then(script_string)
+                            .unwrap_or_else(|| "FFFFFF".to_string());
+                        let duration = call.args.get(1).and_then(script_number).unwrap_or(1.0);
+                        let forced = call.args.get(2).and_then(script_boolean).unwrap_or(false);
+                        self.scriptGameplayApi
+                            .push_command(LuaGameplayCommand::CameraFlash {
+                                camera: camera.to_string(),
+                                color,
+                                duration,
+                                forced,
+                            });
+                    }
+                    "fade" | "fadeout" | "fadein" => {
+                        let color = call
+                            .args
+                            .first()
+                            .and_then(script_string)
+                            .unwrap_or_else(|| "000000".to_string());
+                        let duration = call.args.get(1).and_then(script_number).unwrap_or(1.0);
+                        let forced = call.args.get(2).and_then(script_boolean).unwrap_or(false);
+                        self.scriptGameplayApi
+                            .push_command(LuaGameplayCommand::CameraFade {
+                                camera: camera.to_string(),
+                                color,
+                                duration,
+                                forced,
+                                fade_out: method != "fadein",
+                            });
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
 
@@ -7277,9 +7447,8 @@ impl PlayState {
             .unwrap_or_else(|| ("face".to_string(), [161, 161, 161]));
         self.boyfriendHealthColorArray = player_color;
         self.dadHealthColorArray = opponent_color;
-        self.changeBoyfriendIcon(&player_icon, &player_character)
-            .await;
-        self.changeOpponentIcon(&opponent_icon).await;
+        self.changeBoyfriendIcon(&player_icon, &player_character);
+        self.changeOpponentIcon(&opponent_icon);
         self.reloadHealthBarColors();
         if let Some(screen) = loading {
             screen.draw("FINALIZING...", 0.96);
@@ -8463,11 +8632,11 @@ impl PlayState {
         match role {
             0 => {
                 self.boyfriendHealthColorArray = new_color;
-                self.changeBoyfriendIcon(&new_icon, character_id).await;
+                self.changeBoyfriendIcon(&new_icon, character_id);
             }
             1 => {
                 self.dadHealthColorArray = new_color;
-                self.changeOpponentIcon(&new_icon).await;
+                self.changeOpponentIcon(&new_icon);
             }
             _ => {}
         }
@@ -11956,19 +12125,19 @@ impl PlayState {
         self.reloadHealthBarColors();
     }
 
-    pub async fn changeBoyfriendIcon(&mut self, character: &str, character_id: &str) {
+    pub fn changeBoyfriendIcon(&mut self, character: &str, character_id: &str) {
         // Psych only swaps icons for Boyfriend variants and keeps the
         // character icon when the selected style asset is not installed.
         let icon = bf_icon_style_name(character_id, &self.ClientPrefs.data.bfIconStyle)
             .filter(|icon| HealthIcon::icon_asset_exists(icon))
             .unwrap_or(character);
-        self.iconP1.changeIcon(icon).await;
-        self.iconP3.changeIcon(icon).await;
+        self.iconP1.changeIcon(icon);
+        self.iconP3.changeIcon(icon);
     }
 
-    pub async fn changeOpponentIcon(&mut self, character: &str) {
-        self.iconP2.changeIcon(character).await;
-        self.iconP4.changeIcon(character).await;
+    pub fn changeOpponentIcon(&mut self, character: &str) {
+        self.iconP2.changeIcon(character);
+        self.iconP4.changeIcon(character);
     }
 }
 

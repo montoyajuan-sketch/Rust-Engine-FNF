@@ -18,6 +18,16 @@ pub struct LuaPropertyWrite {
     pub value: ScriptValue,
 }
 
+/// A Psych `callMethod(target.method, args)` call queued while Lua runs.
+/// PlayState applies it after the callback so scripts never mutate Rust
+/// objects directly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LuaMethodCall {
+    pub target: String,
+    pub method: String,
+    pub args: Vec<ScriptValue>,
+}
+
 pub type LuaPropertyGroup = Vec<HashMap<String, ScriptValue>>;
 
 #[derive(Default)]
@@ -32,6 +42,7 @@ struct LuaPropertyBridgeState {
     lua_sprite_solid_colors: HashMap<String, i64>,
     groups: HashMap<String, LuaPropertyGroup>,
     pending_writes: Vec<LuaPropertyWrite>,
+    pending_method_calls: Vec<LuaMethodCall>,
     requested_group_indices: HashMap<String, HashSet<usize>>,
 }
 
@@ -559,6 +570,26 @@ impl LuaPropertyBridge {
                 })?;
             lua.globals().set("setProperty", set_property)?;
 
+            let call_shared = Arc::clone(&shared);
+            let call_method =
+                lua.create_function(move |_lua, (path, args): (String, Option<Value>)| {
+                    let Some((target, method)) = split_method_path(&path) else {
+                        return Ok(Value::Nil);
+                    };
+                    let mut state = call_shared.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("Lua property bridge lock poisoned".into())
+                    })?;
+                    if state.pending_method_calls.len() < 256 {
+                        state.pending_method_calls.push(LuaMethodCall {
+                            target,
+                            method,
+                            args: method_args(args),
+                        });
+                    }
+                    Ok(Value::Nil)
+                })?;
+            lua.globals().set("callMethod", call_method)?;
+
             let get_group_shared = Arc::clone(&shared);
             let get_group = lua.create_function(
                 move |lua, (group, index, property): (String, usize, String)| {
@@ -914,6 +945,34 @@ impl LuaPropertyBridge {
             .lock()
             .map(|mut state| std::mem::take(&mut state.pending_writes))
             .unwrap_or_default()
+    }
+
+    /// Takes `callMethod` requests queued by Lua callbacks.
+    pub fn take_method_calls(&self) -> Vec<LuaMethodCall> {
+        self.state
+            .lock()
+            .map(|mut state| std::mem::take(&mut state.pending_method_calls))
+            .unwrap_or_default()
+    }
+}
+
+fn split_method_path(path: &str) -> Option<(String, String)> {
+    let (target, method) = path.trim().split_once('.')?;
+    let target = target.trim();
+    let method = method.trim();
+    (!target.is_empty() && !method.is_empty()).then(|| (target.to_string(), method.to_string()))
+}
+
+fn method_args(value: Option<Value>) -> Vec<ScriptValue> {
+    match value {
+        Some(Value::Table(table)) => table
+            .sequence_values::<Value>()
+            .filter_map(Result::ok)
+            .take(32)
+            .map(ScriptValue::from_lua_value)
+            .collect(),
+        Some(Value::Nil) | None => Vec::new(),
+        Some(other) => vec![ScriptValue::from_lua_value(other)],
     }
 }
 
@@ -1276,6 +1335,58 @@ mod tests {
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].path, "health");
         assert_eq!(writes[0].value, ScriptValue::Number(1.75));
+    }
+
+    #[test]
+    fn call_method_queues_psych_reflection_requests() {
+        let directory = TestDirectory::new();
+        let script_path = directory.0.join("call_method.lua");
+        fs::write(
+            &script_path,
+            r#"
+                callMethod('iconP1.changeIcon', {'bf-pixel'})
+                callMethod('dad.playAnim', {'singLEFT', true, false, 2})
+                callMethod('camGame.shake', {0.05, 0.4})
+                callMethod('tag.anim.pause', {})
+                callMethod('no-dot')
+                callMethod('', {})
+            "#,
+        )
+        .unwrap();
+
+        let bridge = LuaPropertyBridge::default();
+        let mut manager = ScriptManager::new(ScriptRuntimeConfig::default());
+        bridge.register_api(&mut manager);
+        manager.load_script(&script_path).unwrap();
+
+        let calls = bridge.take_method_calls();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].target, "iconP1");
+        assert_eq!(calls[0].method, "changeIcon");
+        assert_eq!(
+            calls[0].args,
+            vec![ScriptValue::String("bf-pixel".to_string())]
+        );
+        assert_eq!(calls[1].target, "dad");
+        assert_eq!(calls[1].method, "playAnim");
+        assert_eq!(
+            calls[1].args,
+            vec![
+                ScriptValue::String("singLEFT".to_string()),
+                ScriptValue::Boolean(true),
+                ScriptValue::Boolean(false),
+                ScriptValue::Integer(2),
+            ]
+        );
+        assert_eq!(calls[2].target, "camGame");
+        assert_eq!(calls[2].method, "shake");
+        assert_eq!(
+            calls[2].args,
+            vec![ScriptValue::Number(0.05), ScriptValue::Number(0.4)]
+        );
+        assert_eq!(calls[3].target, "tag");
+        assert_eq!(calls[3].method, "anim.pause");
+        assert!(calls[3].args.is_empty());
     }
 
     #[test]

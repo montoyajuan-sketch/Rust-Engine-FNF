@@ -774,6 +774,17 @@ impl LuaGameplayApi {
             .unwrap_or_default()
     }
 
+    /// Queues a Psych `callMethod` that maps to shared gameplay behavior
+    /// (character animations, camera shakes, ...).
+    pub fn push_command(&self, command: LuaGameplayCommand) -> bool {
+        if let Ok(mut commands) = self.commands.lock() {
+            commands.push(command);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn tagged_sound_state(&self, tag: &str) -> Option<LuaSoundState> {
         self.sound_states
             .lock()
