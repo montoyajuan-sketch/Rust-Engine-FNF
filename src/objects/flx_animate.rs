@@ -229,6 +229,16 @@ impl FlxAnimateAtlas {
         antialiasing: bool,
         mod_folder: Option<&str>,
     ) -> Option<Self> {
+        Self::load_from_mod_sync(image_folder, antialiasing, mod_folder)
+    }
+
+    /// Synchronous variant used by Lua's `loadAnimateAtlas`, which runs inside
+    /// a gameplay callback and cannot await the render loop.
+    pub fn load_from_mod_sync(
+        image_folder: &str,
+        antialiasing: bool,
+        mod_folder: Option<&str>,
+    ) -> Option<Self> {
         let requested_folder = Path::new("assets/images").join(image_folder);
         let animation_path = mod_support::resolve_asset_path_from_mod(
             requested_folder.join("Animation.json"),
@@ -378,6 +388,65 @@ impl FlxAnimateAtlas {
             root_frame,
             root,
             root_tint,
+            flip_x,
+            &mut stack,
+            0,
+        );
+    }
+
+    /// Number of frames in a library symbol. Psych's `addBySymbol` uses the
+    /// whole symbol timeline, while `addBySymbolIndices` selects specific ones.
+    pub fn symbol_frame_count(&self, symbol: &str) -> Option<usize> {
+        self.symbol_timeline(symbol)
+            .map(|timeline| timeline.frame_count)
+    }
+
+    fn symbol_timeline(&self, symbol: &str) -> Option<&Timeline> {
+        self.data
+            .symbols
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(symbol.trim()))
+            .map(|(_, timeline)| timeline)
+    }
+
+    /// Draws a full library symbol timeline at an arbitrary transform. Lua
+    /// FlxAnimate sprites use this instead of the root character timeline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_symbol_frame(
+        &self,
+        symbol: &str,
+        frame: usize,
+        position: macroquad::math::Vec2,
+        scale_x: f32,
+        scale_y: f32,
+        rotation: f32,
+        tint: Color,
+        flip_x: bool,
+    ) {
+        let Some(timeline) = self.symbol_timeline(symbol) else {
+            return;
+        };
+        if timeline.frame_count == 0 || tint.a <= 0.0 {
+            return;
+        }
+
+        let (sin, cos) = rotation.to_radians().sin_cos();
+        let scale_x = scale_x.max(0.001);
+        let scale_y = scale_y.max(0.001);
+        let world = Affine2 {
+            a: cos * scale_x,
+            b: sin * scale_x,
+            c: -sin * scale_y,
+            d: cos * scale_y,
+            tx: position.x,
+            ty: position.y,
+        };
+        let mut stack = HashSet::new();
+        self.draw_timeline(
+            timeline,
+            frame.min(timeline.frame_count.saturating_sub(1)),
+            world,
+            tint,
             flip_x,
             &mut stack,
             0,

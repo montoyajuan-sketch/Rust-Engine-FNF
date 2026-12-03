@@ -7,6 +7,7 @@ use crate::backend::lua_property_bridge::LuaPropertyBridge;
 use crate::backend::mod_support;
 use crate::backend::script_runtime::{ScriptManager, ScriptValue};
 use crate::objects::NoteAtlas;
+use crate::objects::flx_animate::FlxAnimateAtlas;
 use crate::objects::note_atlas::AtlasFrame;
 use macroquad::prelude::*;
 use mlua::{Lua, Value, Variadic};
@@ -21,6 +22,34 @@ pub enum LuaSpriteCommand {
         x: f32,
         y: f32,
         animated: bool,
+    },
+    MakeFlxAnimate {
+        tag: String,
+        x: f32,
+        y: f32,
+    },
+    LoadAnimateAtlas {
+        tag: String,
+        folder: String,
+    },
+    AddAnimationBySymbol {
+        tag: String,
+        name: String,
+        symbol: String,
+        framerate: f32,
+        looped: bool,
+        mat_x: f32,
+        mat_y: f32,
+    },
+    AddAnimationBySymbolIndices {
+        tag: String,
+        name: String,
+        symbol: String,
+        indices: Vec<usize>,
+        framerate: f32,
+        looped: bool,
+        mat_x: f32,
+        mat_y: f32,
     },
     LoadGraphic {
         tag: String,
@@ -232,6 +261,153 @@ impl LuaSpriteApi {
                         );
                     }
                     Ok(())
+                })?,
+            )?;
+
+            let commands = Arc::clone(&shared);
+            let objects = Arc::clone(&shared_objects);
+            let order = Arc::clone(&shared_order);
+            let sprite_properties = property_bridge.clone();
+            lua.globals().set(
+                "makeFlxAnimateSprite",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    let tag = string_arg(&args, 0).unwrap_or_default();
+                    let x = number_arg(&args, 1).unwrap_or(0.0);
+                    let y = number_arg(&args, 2).unwrap_or(0.0);
+                    let load_folder = string_arg(&args, 3).filter(|value| !value.trim().is_empty());
+                    if tag.trim().is_empty() {
+                        return Ok(());
+                    }
+                    let tag = sanitize_tag(&tag);
+                    if let Some(properties) = sprite_properties.as_ref() {
+                        properties.seed_lua_sprite(&tag, x, y, 1.0, 1.0);
+                    }
+                    if let Ok(mut objects) = objects.lock() {
+                        objects.insert(tag.clone());
+                    }
+                    if let Ok(mut order) = order.lock() {
+                        order.retain(|item| item != &tag);
+                    }
+                    push_command(
+                        &commands,
+                        LuaSpriteCommand::MakeFlxAnimate {
+                            tag: tag.clone(),
+                            x,
+                            y,
+                        },
+                    );
+                    if let Some(folder) = load_folder {
+                        push_command(
+                            &commands,
+                            LuaSpriteCommand::LoadAnimateAtlas { tag, folder },
+                        );
+                    }
+                    Ok(())
+                })?,
+            )?;
+
+            let commands = Arc::clone(&shared);
+            let objects = Arc::clone(&shared_objects);
+            lua.globals().set(
+                "loadAnimateAtlas",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    let Some(tag) = string_arg(&args, 0) else {
+                        return Ok(());
+                    };
+                    let tag = sanitize_tag(&tag);
+                    let Some(folder) =
+                        string_arg(&args, 1).filter(|value| !value.trim().is_empty())
+                    else {
+                        return Ok(());
+                    };
+                    let exists = objects
+                        .lock()
+                        .map(|items| items.contains(&tag))
+                        .unwrap_or(false);
+                    if exists {
+                        push_command(
+                            &commands,
+                            LuaSpriteCommand::LoadAnimateAtlas { tag, folder },
+                        );
+                    }
+                    Ok(())
+                })?,
+            )?;
+
+            let commands = Arc::clone(&shared);
+            let objects = Arc::clone(&shared_objects);
+            lua.globals().set(
+                "addAnimationBySymbol",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    let (Some(tag), Some(name), Some(symbol)) = (
+                        string_arg(&args, 0),
+                        string_arg(&args, 1),
+                        string_arg(&args, 2),
+                    ) else {
+                        return Ok(false);
+                    };
+                    let tag = sanitize_tag(&tag);
+                    let exists = objects
+                        .lock()
+                        .map(|items| items.contains(&tag))
+                        .unwrap_or(false);
+                    if !exists {
+                        return Ok(false);
+                    }
+                    push_command(
+                        &commands,
+                        LuaSpriteCommand::AddAnimationBySymbol {
+                            tag,
+                            name,
+                            symbol,
+                            framerate: number_arg(&args, 3).unwrap_or(24.0),
+                            looped: boolean_arg(&args, 4).unwrap_or(false),
+                            mat_x: number_arg(&args, 5).unwrap_or(0.0),
+                            mat_y: number_arg(&args, 6).unwrap_or(0.0),
+                        },
+                    );
+                    Ok(true)
+                })?,
+            )?;
+
+            let commands = Arc::clone(&shared);
+            let objects = Arc::clone(&shared_objects);
+            lua.globals().set(
+                "addAnimationBySymbolIndices",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    let (Some(tag), Some(name), Some(symbol)) = (
+                        string_arg(&args, 0),
+                        string_arg(&args, 1),
+                        string_arg(&args, 2),
+                    ) else {
+                        return Ok(false);
+                    };
+                    let tag = sanitize_tag(&tag);
+                    let exists = objects
+                        .lock()
+                        .map(|items| items.contains(&tag))
+                        .unwrap_or(false);
+                    if !exists {
+                        return Ok(false);
+                    }
+                    let mut indices = indices_arg(args.get(3));
+                    if indices.is_empty() {
+                        indices.push(0);
+                    }
+                    push_command(
+                        &commands,
+                        LuaSpriteCommand::AddAnimationBySymbolIndices {
+                            tag,
+                            name,
+                            symbol,
+                            indices,
+                            framerate: number_arg(&args, 4).unwrap_or(24.0),
+                            looped: boolean_arg(&args, 5).unwrap_or(false),
+                            mat_x: number_arg(&args, 6).unwrap_or(0.0),
+                            mat_y: number_arg(&args, 7).unwrap_or(0.0),
+                        },
+                    );
+                    Ok(true)
                 })?,
             )?;
 
@@ -1071,12 +1247,32 @@ struct LuaSpriteAnimation {
     finished: bool,
 }
 
+#[derive(Clone, Debug)]
+struct LuaAnimateAnimation {
+    symbol: String,
+    /// Frames of the symbol timeline played by this animation.
+    frames: Vec<usize>,
+    framerate: f32,
+    looped: bool,
+    reverse: bool,
+    frame_index: usize,
+    accumulator: f32,
+    finished: bool,
+    paused: bool,
+    mat_x: f32,
+    mat_y: f32,
+}
+
 pub struct LuaSprite {
     pub tag: String,
     textures: Vec<Texture2D>,
     atlas_frames: Vec<LuaSpriteFrame>,
     animations: HashMap<String, LuaSpriteAnimation>,
     current_animation: Option<String>,
+    flx_animate: Option<FlxAnimateAtlas>,
+    is_flx_animate: bool,
+    animate_animations: HashMap<String, LuaAnimateAnimation>,
+    current_animate_animation: Option<String>,
     pub x: f32,
     pub y: f32,
     pub alpha: f32,
@@ -1121,6 +1317,10 @@ impl LuaSprite {
             atlas_frames,
             animations: HashMap::new(),
             current_animation: None,
+            flx_animate: None,
+            is_flx_animate: false,
+            animate_animations: HashMap::new(),
+            current_animate_animation: None,
             x,
             y,
             alpha: 1.0,
@@ -1143,6 +1343,121 @@ impl LuaSprite {
         };
         sprite.apply_filter();
         Ok(sprite)
+    }
+
+    pub fn from_flx_animate(tag: String, x: f32, y: f32) -> Self {
+        // `None` only builds an in-memory 1x1 fallback, so this cannot fail on
+        // real files; the sprite draws its FlxAnimate atlas once one is loaded
+        // and an animation starts playing.
+        let mut sprite = Self::from_image(tag, None, x, y, false)
+            .expect("solid Lua sprite texture must be available");
+        sprite.is_flx_animate = true;
+        sprite
+    }
+
+    /// Psych `loadAnimateAtlas`: replace the sprite's FlxAnimate export while
+    /// preserving its position, camera, scroll factors and visibility.
+    pub fn load_animate_atlas(&mut self, folder: &str, antialiasing: bool) -> bool {
+        let Some(atlas) = FlxAnimateAtlas::load_from_mod_sync(folder, antialiasing, None) else {
+            return false;
+        };
+        self.flx_animate = Some(atlas);
+        self.animate_animations.clear();
+        self.current_animate_animation = None;
+        true
+    }
+
+    /// Psych `addAnimationBySymbol`: play the whole symbol timeline.
+    pub fn add_animation_by_symbol(
+        &mut self,
+        name: String,
+        symbol: &str,
+        framerate: f32,
+        looped: bool,
+        mat_x: f32,
+        mat_y: f32,
+    ) -> bool {
+        let Some(count) = self
+            .flx_animate
+            .as_ref()
+            .and_then(|atlas| atlas.symbol_frame_count(symbol))
+        else {
+            return false;
+        };
+        let frames = (0..count).collect::<Vec<_>>();
+        self.insert_animate_animation(name, symbol, frames, framerate, looped, mat_x, mat_y);
+        true
+    }
+
+    /// Psych `addAnimationBySymbolIndices`: play selected symbol frames.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_animation_by_symbol_indices(
+        &mut self,
+        name: String,
+        symbol: &str,
+        indices: &[usize],
+        framerate: f32,
+        looped: bool,
+        mat_x: f32,
+        mat_y: f32,
+    ) -> bool {
+        let Some(count) = self
+            .flx_animate
+            .as_ref()
+            .and_then(|atlas| atlas.symbol_frame_count(symbol))
+        else {
+            return false;
+        };
+        let mut frames = indices
+            .iter()
+            .copied()
+            .filter(|index| *index < count)
+            .collect::<Vec<_>>();
+        if frames.is_empty() {
+            frames.push(0);
+        }
+        self.insert_animate_animation(name, symbol, frames, framerate, looped, mat_x, mat_y);
+        true
+    }
+
+    fn insert_animate_animation(
+        &mut self,
+        name: String,
+        symbol: &str,
+        frames: Vec<usize>,
+        framerate: f32,
+        looped: bool,
+        mat_x: f32,
+        mat_y: f32,
+    ) {
+        self.animate_animations.insert(
+            name.clone(),
+            LuaAnimateAnimation {
+                symbol: symbol.to_string(),
+                frames,
+                framerate: framerate.max(0.1),
+                looped,
+                reverse: false,
+                frame_index: 0,
+                accumulator: 0.0,
+                finished: false,
+                paused: false,
+                mat_x,
+                mat_y,
+            },
+        );
+        if self.current_animate_animation.is_none() {
+            self.current_animate_animation = Some(name);
+        }
+    }
+
+    /// Psych `anim.pause()` / `anim.resume()` on a ModchartAnimateSprite.
+    pub fn set_animate_paused(&mut self, paused: bool) {
+        if let Some(name) = self.current_animate_animation.as_ref()
+            && let Some(animation) = self.animate_animations.get_mut(name)
+        {
+            animation.paused = paused;
+        }
     }
 
     /// Replaces a sprite's texture/atlas without resetting its position, camera,
@@ -1357,6 +1672,26 @@ impl LuaSprite {
         reverse: bool,
         start_frame: usize,
     ) -> bool {
+        if let Some(animation) = self.animate_animations.get_mut(name) {
+            if force || self.current_animate_animation.as_deref() != Some(name) {
+                animation.reverse = reverse;
+                animation.frame_index = if reverse {
+                    animation
+                        .frames
+                        .len()
+                        .saturating_sub(1)
+                        .saturating_sub(start_frame)
+                } else {
+                    start_frame.min(animation.frames.len().saturating_sub(1))
+                };
+                animation.accumulator = 0.0;
+                animation.finished = false;
+            }
+            animation.paused = false;
+            self.current_animate_animation = Some(name.to_string());
+            return true;
+        }
+
         let Some(animation) = self.animations.get_mut(name) else {
             return false;
         };
@@ -1381,6 +1716,40 @@ impl LuaSprite {
     /// Advances the active animation and returns true exactly once when a
     /// non-looping animation reaches its final frame.
     pub fn update(&mut self, elapsed: f32) -> bool {
+        if let Some(name) = self.current_animate_animation.clone()
+            && let Some(animation) = self.animate_animations.get_mut(&name)
+        {
+            if animation.paused || animation.finished || animation.frames.len() <= 1 {
+                return false;
+            }
+            animation.accumulator += elapsed.max(0.0);
+            let frame_duration = 1.0 / animation.framerate.max(0.1);
+            let mut just_finished = false;
+            while animation.accumulator >= frame_duration {
+                animation.accumulator -= frame_duration;
+                if animation.reverse {
+                    if animation.frame_index > 0 {
+                        animation.frame_index -= 1;
+                    } else if animation.looped {
+                        animation.frame_index = animation.frames.len() - 1;
+                    } else {
+                        animation.finished = true;
+                        just_finished = true;
+                        break;
+                    }
+                } else if animation.frame_index + 1 < animation.frames.len() {
+                    animation.frame_index += 1;
+                } else if animation.looped {
+                    animation.frame_index = 0;
+                } else {
+                    animation.finished = true;
+                    just_finished = true;
+                    break;
+                }
+            }
+            return just_finished;
+        }
+
         let Some(name) = self.current_animation.as_ref() else {
             return false;
         };
@@ -1419,10 +1788,18 @@ impl LuaSprite {
     }
 
     pub fn current_animation_name(&self) -> Option<&str> {
-        self.current_animation.as_deref()
+        self.current_animate_animation
+            .as_deref()
+            .or(self.current_animation.as_deref())
     }
 
     pub fn current_animation_finished(&self) -> bool {
+        if let Some(name) = self.current_animate_animation.as_ref() {
+            return self
+                .animate_animations
+                .get(name)
+                .is_some_and(|animation| animation.finished);
+        }
         self.current_animation
             .as_ref()
             .and_then(|name| self.animations.get(name))
@@ -1584,6 +1961,31 @@ impl LuaSprite {
         };
         let x = x - self.offset_x * self.scale_x;
         let y = y - self.offset_y * self.scale_y;
+
+        if self.is_flx_animate {
+            if let Some(atlas) = self.flx_animate.as_ref()
+                && let Some(name) = self.current_animate_animation.as_ref()
+                && let Some(animation) = self.animate_animations.get(name)
+            {
+                let frame = animation
+                    .frames
+                    .get(animation.frame_index)
+                    .copied()
+                    .unwrap_or(0);
+                atlas.draw_symbol_frame(
+                    &animation.symbol,
+                    frame,
+                    vec2(x + animation.mat_x, y + animation.mat_y),
+                    self.scale_x,
+                    self.scale_y,
+                    self.angle,
+                    tint,
+                    self.flip_x,
+                );
+            }
+            gl_use_default_material();
+            return;
+        }
 
         let frame = self.current_animation.as_ref().and_then(|name| {
             self.animations
@@ -2183,6 +2585,89 @@ mod tests {
         assert!(matches!(
             commands.get(19),
             Some(LuaSpriteCommand::Remove { tag, destroy: true }) if tag == "character"
+        ));
+    }
+
+    #[test]
+    fn flx_animate_lua_api_queues_atlas_and_symbol_animations() {
+        let directory = TestDirectory::new();
+        let script_path = directory.0.join("flx_animate.lua");
+        fs::write(
+            &script_path,
+            r#"
+                makeFlxAnimateSprite('cut.scene', -10, 20, 'cutscene/main')
+                loadAnimateAtlas('cutscene', 'cutscene/other')
+                animate_ok = addAnimationBySymbol('cutscene', 'idle', 'main', 30, true)
+                indices_ok = addAnimationBySymbolIndices('cutscene', 'walk', 'main', {0, 2, 4}, 12, false, 5, 6)
+                missing_ok = addAnimationBySymbol('missing', 'idle', 'main')
+                exists = luaSpriteExists('cutscene')
+            "#,
+        )
+        .unwrap();
+
+        let api = LuaSpriteApi::default();
+        let mut manager = ScriptManager::new(ScriptRuntimeConfig::default());
+        api.register_api(&mut manager);
+        assert!(manager.load_script(&script_path).unwrap());
+
+        let script = &manager.scripts()[0];
+        for name in ["animate_ok", "indices_ok", "exists"] {
+            assert_eq!(
+                script.get_global(name).unwrap(),
+                ScriptValue::Boolean(true),
+                "{name} should be true"
+            );
+        }
+        assert_eq!(
+            script.get_global("missing_ok").unwrap(),
+            ScriptValue::Boolean(false)
+        );
+
+        let commands = api.take_commands();
+        assert_eq!(commands.len(), 5);
+        assert!(matches!(
+            commands.first(),
+            Some(LuaSpriteCommand::MakeFlxAnimate { tag, x, y })
+                if tag == "cutscene" && *x == -10.0 && *y == 20.0
+        ));
+        assert!(matches!(
+            commands.get(1),
+            Some(LuaSpriteCommand::LoadAnimateAtlas { tag, folder })
+                if tag == "cutscene" && folder == "cutscene/main"
+        ));
+        assert!(matches!(
+            commands.get(2),
+            Some(LuaSpriteCommand::LoadAnimateAtlas { tag, folder })
+                if tag == "cutscene" && folder == "cutscene/other"
+        ));
+        assert!(matches!(
+            commands.get(3),
+            Some(LuaSpriteCommand::AddAnimationBySymbol {
+                tag,
+                name,
+                symbol,
+                framerate,
+                looped: true,
+                mat_x: 0.0,
+                mat_y: 0.0,
+            }) if tag == "cutscene" && name == "idle" && symbol == "main" && *framerate == 30.0
+        ));
+        assert!(matches!(
+            commands.get(4),
+            Some(LuaSpriteCommand::AddAnimationBySymbolIndices {
+                tag,
+                name,
+                symbol,
+                indices,
+                framerate,
+                looped: false,
+                mat_x: 5.0,
+                mat_y: 6.0,
+            }) if tag == "cutscene"
+                && name == "walk"
+                && symbol == "main"
+                && indices == &[0, 2, 4]
+                && *framerate == 12.0
         ));
     }
 

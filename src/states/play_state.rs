@@ -3611,6 +3611,59 @@ impl PlayState {
                         Err(error) => eprintln!("Lua sprite load error [{tag}]: {error}"),
                     }
                 }
+                LuaSpriteCommand::MakeFlxAnimate { tag, x, y } => {
+                    self.luaSprites.retain(|sprite| sprite.tag != tag);
+                    if self.luaSprites.len() >= 512 {
+                        eprintln!("Lua sprite limit reached (512); ignoring {tag}");
+                        continue;
+                    }
+                    self.luaSprites.push(LuaSprite::from_flx_animate(tag, x, y));
+                }
+                LuaSpriteCommand::LoadAnimateAtlas { tag, folder } => {
+                    if let Some(sprite) =
+                        self.luaSprites.iter_mut().find(|sprite| sprite.tag == tag)
+                    {
+                        if !sprite.load_animate_atlas(&folder, self.ClientPrefs.data.antialiasing) {
+                            eprintln!("FlxAnimate atlas load error [{tag}]: {folder}");
+                        }
+                    }
+                }
+                LuaSpriteCommand::AddAnimationBySymbol {
+                    tag,
+                    name,
+                    symbol,
+                    framerate,
+                    looped,
+                    mat_x,
+                    mat_y,
+                } => {
+                    if let Some(sprite) =
+                        self.luaSprites.iter_mut().find(|sprite| sprite.tag == tag)
+                        && !sprite
+                            .add_animation_by_symbol(name, &symbol, framerate, looped, mat_x, mat_y)
+                    {
+                        eprintln!("FlxAnimate symbol not found [{tag}]: {symbol}");
+                    }
+                }
+                LuaSpriteCommand::AddAnimationBySymbolIndices {
+                    tag,
+                    name,
+                    symbol,
+                    indices,
+                    framerate,
+                    looped,
+                    mat_x,
+                    mat_y,
+                } => {
+                    if let Some(sprite) =
+                        self.luaSprites.iter_mut().find(|sprite| sprite.tag == tag)
+                        && !sprite.add_animation_by_symbol_indices(
+                            name, &symbol, &indices, framerate, looped, mat_x, mat_y,
+                        )
+                    {
+                        eprintln!("FlxAnimate symbol not found [{tag}]: {symbol}");
+                    }
+                }
                 LuaSpriteCommand::LoadGraphic {
                     tag,
                     image,
@@ -4949,6 +5002,16 @@ impl PlayState {
                     .unwrap_or(0.0)
                     .max(0.0) as usize;
                 sprite.play_animation(&name, force, reverse, start_frame);
+            } else if matches!(
+                method.as_str(),
+                "anim.pause" | "animation.pause" | "pauseanimation"
+            ) {
+                sprite.set_animate_paused(true);
+            } else if matches!(
+                method.as_str(),
+                "anim.resume" | "animation.resume" | "resumeanimation"
+            ) {
+                sprite.set_animate_paused(false);
             }
             return;
         }
