@@ -123,6 +123,12 @@ pub struct LuaSpriteApi {
 }
 
 impl LuaSpriteApi {
+    /// Shared set of live sprite tags, used by Psych shader functions to
+    /// validate `setSpriteShader`/`removeSpriteShader` targets synchronously.
+    pub fn objects_handle(&self) -> Arc<Mutex<HashSet<String>>> {
+        Arc::clone(&self.objects)
+    }
+
     pub fn register_api(&self, manager: &mut ScriptManager) {
         self.register_api_inner(manager, None);
     }

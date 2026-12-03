@@ -2136,6 +2136,9 @@ impl PlayState {
         rust_api.register_api(&mut state.scriptManager);
         state
             .scriptShaderApi
+            .set_known_objects(state.scriptSpriteApi.objects_handle());
+        state
+            .scriptShaderApi
             .set_shaders_enabled(state.ClientPrefs.data.shaders);
         let shader_api = state.scriptShaderApi.clone();
         shader_api.register_api(&mut state.scriptManager);
@@ -3188,6 +3191,10 @@ impl PlayState {
                 LuaSpriteCommand::Remove { tag, destroy } => {
                     if destroy {
                         self.luaSprites.retain(|sprite| sprite.tag != tag);
+                        self.scriptShaderApi.clear_object(&tag);
+                        self.luaSpriteShaderMaterials.remove(&tag);
+                        self.luaSpriteShaderTextures
+                            .retain(|(owner, _), _| owner != &tag);
                     } else if let Some(sprite) =
                         self.luaSprites.iter_mut().find(|sprite| sprite.tag == tag)
                     {
@@ -11276,10 +11283,15 @@ impl PlayState {
 
         self.healthBar.draw();
         self.draw_lua_hud_ordered(&self.luaHudAfterHealthBar);
-        self.iconP1.draw();
-        self.iconP2.draw();
-        self.iconP3.draw();
-        self.iconP4.draw();
+        for (tag, icon) in [
+            ("iconP1", &self.iconP1),
+            ("iconP2", &self.iconP2),
+            ("iconP3", &self.iconP3),
+            ("iconP4", &self.iconP4),
+        ] {
+            let material = self.sprite_shader_material(tag, (icon.frameWidth, icon.frameHeight));
+            icon.draw(material.as_ref());
+        }
         self.scoreTxt.draw(self.selectedFont());
 
         for score_text in self.scoreTxtOthers.values() {

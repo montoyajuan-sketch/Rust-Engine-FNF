@@ -168,7 +168,7 @@ pub fn register_api(manager: &mut ScriptManager) {
         lua.globals().set(
             "getModSetting",
             lua.create_function(|lua, (save_tag, mod_name): (String, Option<String>)| {
-                let mod_name = mod_name.filter(|name| !name.trim().is_empty()).or_else(|| {
+                let mod_name = mod_name.or_else(|| {
                     lua.globals()
                         .get::<Option<String>>("modFolder")
                         .ok()
@@ -647,6 +647,7 @@ mod tests {
                 assert(keys.keyboard == 'A' and keys.gamepad == 'X')
                 assert(getModSetting('missing') == nil)
                 assert(getModSetting('enabled', 'missing-mod') == nil)
+                assert(getModSetting('enabled', '') == nil)
             "#,
         )
         .unwrap();

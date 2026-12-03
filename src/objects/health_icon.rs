@@ -156,7 +156,7 @@ impl HealthIcon {
         self.rotationTarget = 0.0;
     }
 
-    pub fn draw(&self) {
+    pub fn draw(&self, material: Option<&macroquad::material::Material>) {
         if !self.visible || self.alpha <= 0.0 {
             return;
         }
@@ -173,6 +173,9 @@ impl HealthIcon {
                 self.frameHeight,
             );
             let size = vec2(150.0 * self.scale, 150.0 * self.scale);
+            if let Some(material) = material {
+                gl_use_material(material);
+            }
             draw_texture_ex(
                 texture,
                 self.x - self.iconOffsets[0] * self.scale,
@@ -186,6 +189,9 @@ impl HealthIcon {
                     ..Default::default()
                 },
             );
+            if material.is_some() {
+                gl_use_default_material();
+            }
         }
     }
 }

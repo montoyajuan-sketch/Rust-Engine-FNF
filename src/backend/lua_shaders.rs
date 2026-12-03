@@ -101,11 +101,24 @@ pub struct LuaShaderApi {
     samplers: Arc<Mutex<HashMap<(String, String), String>>>,
     commands: Arc<Mutex<Vec<LuaShaderCommand>>>,
     shaders_enabled: Arc<AtomicBool>,
+    known_objects: Arc<Mutex<HashSet<String>>>,
 }
 
 impl LuaShaderApi {
     pub fn set_shaders_enabled(&self, enabled: bool) {
         self.shaders_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Share the live Lua sprite tag set so shader calls can mirror Psych's
+    /// "object not found" return values.
+    pub fn set_known_objects(&mut self, objects: Arc<Mutex<HashSet<String>>>) {
+        self.known_objects = objects;
+    }
+
+    /// Drop every shader value owned by an object (used when the sprite is
+    /// destroyed or removeSpriteShader runs).
+    pub fn clear_object(&self, tag: &str) {
+        clear_tag_shader_state(tag, &self.assignments, &self.uniforms, &self.samplers);
     }
 
     pub fn take_commands(&self) -> Vec<LuaShaderCommand> {
@@ -173,6 +186,13 @@ impl LuaShaderApi {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_object(&self, tag: &str) {
+        if let Ok(mut objects) = self.known_objects.lock() {
+            objects.insert(tag.to_string());
+        }
+    }
+
     pub fn register_api(&self, manager: &mut ScriptManager) {
         let sources = Arc::clone(&self.sources);
         let assignments = Arc::clone(&self.assignments);
@@ -180,6 +200,7 @@ impl LuaShaderApi {
         let samplers = Arc::clone(&self.samplers);
         let commands = Arc::clone(&self.commands);
         let shaders_enabled = Arc::clone(&self.shaders_enabled);
+        let known_objects = Arc::clone(&self.known_objects);
         manager.register_api(move |lua: &Lua| {
             let init_sources = Arc::clone(&sources);
             let init_enabled = Arc::clone(&shaders_enabled);
@@ -217,6 +238,7 @@ impl LuaShaderApi {
             let assign_uniforms = Arc::clone(&uniforms);
             let assign_samplers = Arc::clone(&samplers);
             let assign_commands = Arc::clone(&commands);
+            let assign_objects = Arc::clone(&known_objects);
             lua.globals().set(
                 "setSpriteShader",
                 lua.create_function(move |_lua, args: (Option<String>, Option<String>)| {
@@ -242,17 +264,20 @@ impl LuaShaderApi {
                     {
                         return Ok(false);
                     }
+                    if !is_known_shader_target(&assign_objects, &tag) {
+                        return Ok(false);
+                    }
                     if let Ok(mut sources) = assign_sources.lock() {
                         sources.insert(shader.clone());
                     }
+                    clear_tag_shader_state(
+                        &tag,
+                        &assign_assignments,
+                        &assign_uniforms,
+                        &assign_samplers,
+                    );
                     if let Ok(mut assignments) = assign_assignments.lock() {
                         assignments.insert(tag.clone(), shader.clone());
-                    }
-                    if let Ok(mut uniforms) = assign_uniforms.lock() {
-                        uniforms.retain(|(owner, _), _| owner != &tag);
-                    }
-                    if let Ok(mut samplers) = assign_samplers.lock() {
-                        samplers.retain(|(owner, _), _| owner != &tag);
                     }
                     if let Ok(mut pending) = assign_commands.lock() {
                         pending.push(LuaShaderCommand::Assign { tag, shader });
@@ -265,21 +290,22 @@ impl LuaShaderApi {
             let remove_uniforms = Arc::clone(&uniforms);
             let remove_samplers = Arc::clone(&samplers);
             let remove_commands = Arc::clone(&commands);
+            let remove_objects = Arc::clone(&known_objects);
             lua.globals().set(
                 "removeSpriteShader",
                 lua.create_function(move |_lua, tag: Option<String>| {
                     let Some(tag) = tag.as_deref().and_then(normalize_object_tag) else {
                         return Ok(false);
                     };
-                    if let Ok(mut assignments) = remove_assignments.lock() {
-                        assignments.remove(&tag);
+                    if !is_known_shader_target(&remove_objects, &tag) {
+                        return Ok(false);
                     }
-                    if let Ok(mut uniforms) = remove_uniforms.lock() {
-                        uniforms.retain(|(owner, _), _| owner != &tag);
-                    }
-                    if let Ok(mut samplers) = remove_samplers.lock() {
-                        samplers.retain(|(owner, _), _| owner != &tag);
-                    }
+                    clear_tag_shader_state(
+                        &tag,
+                        &remove_assignments,
+                        &remove_uniforms,
+                        &remove_samplers,
+                    );
                     if let Ok(mut pending) = remove_commands.lock() {
                         pending.push(LuaShaderCommand::Remove { tag });
                     }
@@ -609,6 +635,51 @@ fn normalize_object_tag(object: &str) -> Option<String> {
     Some(tag.to_string())
 }
 
+/// Objects that `PlayState` draws with a runtime shader even though they are
+/// not Lua sprites: the three characters and the health icons.
+fn is_shader_target_alias(tag: &str) -> bool {
+    matches!(
+        tag,
+        "boyfriend"
+            | "bf"
+            | "dad"
+            | "opponent"
+            | "gf"
+            | "girlfriend"
+            | "iconP1"
+            | "iconP2"
+            | "iconP3"
+            | "iconP4"
+    )
+}
+
+fn is_known_shader_target(known_objects: &Arc<Mutex<HashSet<String>>>, tag: &str) -> bool {
+    if is_shader_target_alias(tag) {
+        return true;
+    }
+    known_objects
+        .lock()
+        .map(|objects| objects.contains(tag))
+        .unwrap_or(false)
+}
+
+fn clear_tag_shader_state(
+    tag: &str,
+    assignments: &Arc<Mutex<HashMap<String, String>>>,
+    uniforms: &Arc<Mutex<HashMap<(String, String), ShaderUniformValue>>>,
+    samplers: &Arc<Mutex<HashMap<(String, String), String>>>,
+) {
+    if let Ok(mut assignments) = assignments.lock() {
+        assignments.remove(tag);
+    }
+    if let Ok(mut uniforms) = uniforms.lock() {
+        uniforms.retain(|(owner, _), _| owner != tag);
+    }
+    if let Ok(mut samplers) = samplers.lock() {
+        samplers.retain(|(owner, _), _| owner != tag);
+    }
+}
+
 fn sanitize_uniform_name(name: &str) -> Option<String> {
     let name = name.trim();
     if name.is_empty()
@@ -889,6 +960,7 @@ end
         let api = LuaShaderApi::default();
         api.set_shaders_enabled(true);
         api.seed_source("demo");
+        api.seed_object("bg");
         api.register_api(&mut manager);
         assert!(manager.load_script(&script).expect("load script"));
         let report = manager.call_all("run", &[], false);
@@ -901,6 +973,42 @@ end
             commands.as_slice(),
             [LuaShaderCommand::Assign { tag, shader }, LuaShaderCommand::Remove { .. }]
                 if tag == "bg" && shader == "demo"
+        ));
+    }
+
+    #[test]
+    fn shader_api_rejects_missing_objects_like_psych() {
+        let directory = TestDirectory::new();
+        let script = directory.write(
+            "missing.lua",
+            r#"
+function run()
+  assert(initLuaShader('demo'))
+  assert(not setSpriteShader('missing', 'demo'))
+  assert(not removeSpriteShader('missing'))
+  assert(setSpriteShader('boyfriend', 'demo'))
+  assert(setShaderFloat('boyfriend', 'amount', 0.5))
+  assert(removeSpriteShader('boyfriend'))
+  return true
+end
+"#,
+        );
+        let mut manager = ScriptManager::default();
+        let api = LuaShaderApi::default();
+        api.set_shaders_enabled(true);
+        api.seed_source("demo");
+        api.register_api(&mut manager);
+        assert!(manager.load_script(&script).expect("load script"));
+        let report = manager.call_all("run", &[], false);
+        assert_eq!(
+            report.return_value,
+            crate::backend::script_runtime::ScriptValue::Boolean(true)
+        );
+        let commands = api.take_commands();
+        assert!(matches!(
+            commands.as_slice(),
+            [LuaShaderCommand::Assign { tag, shader }, LuaShaderCommand::Remove { .. }]
+                if tag == "boyfriend" && shader == "demo"
         ));
     }
 
