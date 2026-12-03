@@ -21,6 +21,22 @@ pub struct NoteAtlas {
     frames: Vec<AtlasFrame>,
 }
 
+impl AtlasFrame {
+    /// Matches Psych animation prefixes, including punctuation used by
+    /// some stock atlases (for example "BF HEY!!0000"). A suffix containing
+    /// whitespace or letters is treated as a different animation, so
+    /// "purple" still does not catch "purple hold piece".
+    pub fn matches_prefix(&self, prefix: &str) -> bool {
+        self.name == prefix
+            || self.name.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.chars().all(|character| {
+                    character.is_ascii_digit()
+                        || (!character.is_ascii_alphanumeric() && !character.is_ascii_whitespace())
+                })
+            })
+    }
+}
+
 impl NoteAtlas {
     pub fn from_xml(xml: &str) -> Self {
         let mut frames = Vec::new();
@@ -134,20 +150,17 @@ impl NoteAtlas {
         let mut matched: Vec<&AtlasFrame> = self
             .frames
             .iter()
-            .filter(|frame| {
-                frame.name == prefix
-                    || frame.name.strip_prefix(prefix).is_some_and(|suffix| {
-                        suffix.chars().all(|character| {
-                            character.is_ascii_digit()
-                                || (!character.is_ascii_alphanumeric()
-                                    && !character.is_ascii_whitespace())
-                        })
-                    })
-            })
+            .filter(|frame| frame.matches_prefix(prefix))
             .collect();
 
         matched.sort_by_key(|frame| trailing_number(&frame.name));
         matched
+    }
+
+    /// Builds an atlas from frames that are already in display order. Used by
+    /// Psych-style grid graphics and multi-image frame lists.
+    pub fn frames(&self) -> &[AtlasFrame] {
+        &self.frames
     }
 
     pub fn frame(&self, prefix: &str, index: usize) -> Option<&AtlasFrame> {
@@ -245,7 +258,7 @@ fn number(tag: &str, name: &str) -> Option<f32> {
     attribute(tag, name)?.parse().ok()
 }
 
-fn trailing_number(name: &str) -> u32 {
+pub(crate) fn trailing_number(name: &str) -> u32 {
     let digits: String = name
         .chars()
         .rev()

@@ -202,7 +202,7 @@ enum TimelineElement {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ParsedFlxAnimate {
     root: Timeline,
     symbols: HashMap<String, Timeline>,
@@ -211,7 +211,7 @@ struct ParsedFlxAnimate {
     framerate: f32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FlxAnimateAtlas {
     textures: Vec<Texture2D>,
     data: ParsedFlxAnimate,

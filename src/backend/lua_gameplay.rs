@@ -125,6 +125,10 @@ pub enum LuaGameplayCommand {
     PrecacheImage {
         image: String,
     },
+    AddCharacterToList {
+        name: String,
+        role: u8,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -660,11 +664,32 @@ impl LuaGameplayApi {
                 })?,
             )?;
 
-            // Psych preloads characters for later curCharacter swaps. The
-            // engine resolves character JSON lazily, so this is a no-op.
+            // Psych preloads alternate characters so Change Character does not
+            // stall mid-song. The engine queues an async load for that map.
+            let commands = Arc::clone(&shared);
             lua.globals().set(
                 "addCharacterToList",
-                lua.create_function(|_lua, (_name, _kind): (String, String)| Ok(()))?,
+                lua.create_function(move |_lua, (name, kind): (String, Option<String>)| {
+                    let name = name.trim().to_string();
+                    if name.is_empty() {
+                        return Ok(());
+                    }
+                    let role = match kind
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "dad" => 1,
+                        "gf" | "girlfriend" => 2,
+                        _ => 0,
+                    };
+                    push_command(
+                        &commands,
+                        LuaGameplayCommand::AddCharacterToList { name, role },
+                    );
+                    Ok(())
+                })?,
             )?;
 
             let commands = Arc::clone(&shared);
@@ -897,6 +922,10 @@ mod tests {
                 playSound('ChartingTick', 0.5)
                 assert(playMusic('gameover/gameOver', 0.8, true))
                 assert(soundFadeOut('', 0.3, 0))
+                addCharacterToList('bf-car', 'bf')
+                addCharacterToList('dad-car', 'dad')
+                addCharacterToList('gf-car', 'girlfriend')
+                addCharacterToList('default-car')
             "#,
         )
         .unwrap();
@@ -911,7 +940,7 @@ mod tests {
         let _ = fs::remove_file(path);
 
         let commands = api.take_commands();
-        assert_eq!(commands.len(), 10);
+        assert_eq!(commands.len(), 14);
         assert!(matches!(
             commands[0],
             LuaGameplayCommand::CharacterPlayAnim { ref character, ref animation, force: true }
@@ -947,6 +976,18 @@ mod tests {
                     && (duration - 0.3).abs() < 0.0001
                     && to_volume == 0.0
         ));
+        for (index, expected_name, expected_role) in [
+            (10, "bf-car", 0),
+            (11, "dad-car", 1),
+            (12, "gf-car", 2),
+            (13, "default-car", 0),
+        ] {
+            assert!(matches!(
+                &commands[index],
+                LuaGameplayCommand::AddCharacterToList { name, role }
+                    if name == expected_name && *role == expected_role
+            ));
+        }
     }
 
     #[test]
@@ -1102,7 +1143,12 @@ mod tests {
         ));
         assert!(matches!(commands[2], LuaGameplayCommand::StartCountdown));
         assert!(matches!(commands[3], LuaGameplayCommand::EndSong));
-        assert_eq!(commands.len(), 7);
+        assert_eq!(commands.len(), 8);
+        assert!(matches!(
+            &commands[7],
+            LuaGameplayCommand::AddCharacterToList { name, role }
+                if name == "bf-pixel" && *role == 1
+        ));
     }
 
     #[test]

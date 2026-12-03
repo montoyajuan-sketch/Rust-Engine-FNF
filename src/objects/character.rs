@@ -25,7 +25,7 @@ enum CharacterFrame {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct CharacterAtlas {
     texture: Texture2D,
     atlas: NoteAtlas,
@@ -39,7 +39,7 @@ struct CharacterAnimation {
     offsets: [f32; 2],
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CharacterSprite {
     pub name: String,
     pub world_position: macroquad::math::Vec2,

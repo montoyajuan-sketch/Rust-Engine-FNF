@@ -5,11 +5,25 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LuaSubstateCommand {
-    Open { name: String, pause_game: bool },
+    Open {
+        name: String,
+        pause_game: bool,
+    },
     Close,
-    Insert { tag: String, position: i32 },
-    RestartSong { skip_transition: bool },
-    ExitSong { skip_transition: bool },
+    Insert {
+        tag: String,
+        position: i32,
+    },
+    RestartSong {
+        skip_transition: bool,
+    },
+    ExitSong {
+        skip_transition: bool,
+    },
+    LoadSong {
+        name: String,
+        difficulty: Option<i64>,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -85,6 +99,23 @@ impl LuaSubstateApi {
                     )
                 })?,
             )?;
+            let commands = Arc::clone(&shared);
+            lua.globals().set(
+                "loadSong",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    // Psych: loadSong(?name, ?difficultyNum = -1). An empty name
+                    // keeps the current song and -1 keeps the current difficulty;
+                    // resolution happens on the game thread when the action runs.
+                    let name = string_arg(&args, 0)
+                        .map(|name| name.trim().to_string())
+                        .unwrap_or_default();
+                    if name.len() > 128 {
+                        return Ok(false);
+                    }
+                    let difficulty = number_arg(&args, 1).map(|value| value as i64);
+                    push(&commands, LuaSubstateCommand::LoadSong { name, difficulty })
+                })?,
+            )?;
             Ok(())
         });
     }
@@ -151,6 +182,9 @@ mod tests {
             assert(closeCustomSubstate())
             assert(restartSong(true))
             assert(exitSong(false))
+            assert(loadSong('bopeebo'))
+            assert(loadSong('', 2))
+            assert(not loadSong(string.rep('x', 160)))
         "#,
         )
         .unwrap();
@@ -176,6 +210,14 @@ mod tests {
                 },
                 LuaSubstateCommand::ExitSong {
                     skip_transition: false
+                },
+                LuaSubstateCommand::LoadSong {
+                    name: "bopeebo".into(),
+                    difficulty: None
+                },
+                LuaSubstateCommand::LoadSong {
+                    name: String::new(),
+                    difficulty: Some(2)
                 },
             ]
         );

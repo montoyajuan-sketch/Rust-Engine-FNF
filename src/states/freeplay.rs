@@ -1594,6 +1594,41 @@ fn paths_match(left: &Path, right: &Path) -> bool {
         .eq_ignore_ascii_case(&right.to_string_lossy().replace('/', "\\"))
 }
 
+/// Resolves the chart Psych's `loadSong(name, difficulty)` reads:
+/// `assets/data/<song>/<song><suffix>.json`, letting mods override base data.
+pub fn resolve_song_chart(song_name: &str, difficulty_name: &str) -> Option<PathBuf> {
+    let key = format_to_song_path(song_name);
+    if key.is_empty() {
+        return None;
+    }
+    let dir = mod_support::resolve_asset_path(Path::new("assets/data").join(&key));
+    let chart = difficulty_path(&dir, &key, difficulty_name);
+    chart.is_file().then_some(chart)
+}
+
+/// Difficulty names for `loadSong(name, difficultyNum)` taken from the week
+/// entry, matching Psych's `Difficulty.list` indexing.
+pub fn difficulty_names_for_song(song_name: &str) -> Vec<String> {
+    let key = format_to_song_path(song_name);
+    if key.is_empty() {
+        return Vec::new();
+    }
+    load_catalog()
+        .ok()
+        .and_then(|songs| {
+            songs
+                .into_iter()
+                .find(|song| song.key.eq_ignore_ascii_case(&key))
+        })
+        .map(|song| {
+            song.difficulties
+                .into_iter()
+                .map(|difficulty| difficulty.name)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn strip_known_difficulty_suffix(stem: &str) -> &str {
     for suffix in ["-easy", "-normal", "-hard"] {
         if stem.to_ascii_lowercase().ends_with(suffix) {
@@ -1737,8 +1772,9 @@ async fn texture(key: &str) -> Option<Texture2D> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FreeplayAction, FreeplayDifficulty, FreeplaySong, album_for_week, difficulty_path,
-        format_to_song_path, freeplay_mobile_action, load_catalog, songs_for_modpack,
+        FreeplayAction, FreeplayDifficulty, FreeplaySong, album_for_week,
+        difficulty_names_for_song, difficulty_path, format_to_song_path, freeplay_mobile_action,
+        load_catalog, resolve_song_chart, songs_for_modpack,
     };
     use crate::objects::note_atlas::NoteAtlas;
     use crate::states::input::ControlInputFrame;
@@ -1887,6 +1923,25 @@ mod tests {
         assert_eq!(album_for_week("week6"), "volume3");
         assert_eq!(album_for_week("weekend1"), "expansion1");
     }
+    #[test]
+    fn load_song_resolution_matches_psych_chart_names() {
+        let chart = resolve_song_chart("Bopeebo", "Hard").expect("stock Hard chart should exist");
+        assert_eq!(
+            chart.file_name().and_then(|name| name.to_str()),
+            Some("bopeebo-hard.json")
+        );
+        let normal = resolve_song_chart("Bopeebo", "Normal").expect("stock chart should exist");
+        assert_eq!(
+            normal.file_name().and_then(|name| name.to_str()),
+            Some("bopeebo.json")
+        );
+        assert_eq!(resolve_song_chart("", "Normal"), None);
+        assert_eq!(
+            difficulty_names_for_song("Bopeebo"),
+            ["Easy", "Normal", "Hard"]
+        );
+    }
+
     #[test]
     fn psych_week_files_build_a_real_song_catalog() {
         let songs = load_catalog().expect("week and chart data should exist");

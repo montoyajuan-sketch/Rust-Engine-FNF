@@ -72,11 +72,21 @@ struct LuaCustomSubstate {
     display_order: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LuaSongAction {
-    Restart { skip_transition: bool },
-    Exit { skip_transition: bool },
-    ChangeDifficulty { index: usize },
+    Restart {
+        skip_transition: bool,
+    },
+    Exit {
+        skip_transition: bool,
+    },
+    LoadSong {
+        name: String,
+        difficulty: Option<i64>,
+    },
+    ChangeDifficulty {
+        index: usize,
+    },
     OpenOptions,
 }
 
@@ -1461,6 +1471,9 @@ pub struct PlayState {
     scriptGroupSnapshotNoteCount: Option<usize>,
     scriptSpriteApi: LuaSpriteApi,
     luaSprites: Vec<LuaSprite>,
+    /// Characters preloaded by addCharacterToList, keyed by Psych role and name.
+    preloadedCharacters: HashMap<(u8, String), CharacterSprite>,
+    pendingCharacterPreloads: Vec<(u8, String)>,
     scriptTextApi: LuaTextApi,
     luaTexts: Vec<LuaText>,
     scriptRustApi: LuaRustApi,
@@ -1919,6 +1932,8 @@ impl PlayState {
             scriptGroupSnapshotNoteCount: None,
             scriptSpriteApi: LuaSpriteApi::default(),
             luaSprites: Vec::new(),
+            preloadedCharacters: HashMap::new(),
+            pendingCharacterPreloads: Vec::new(),
             scriptTextApi: LuaTextApi::default(),
             luaTexts: Vec::new(),
             scriptRustApi: LuaRustApi::default(),
@@ -3068,12 +3083,38 @@ impl PlayState {
                     tag,
                     image,
                     animated,
+                    grid_x,
+                    grid_y,
                 } => {
                     if let Some(sprite) =
                         self.luaSprites.iter_mut().find(|sprite| sprite.tag == tag)
                     {
-                        if let Err(error) = sprite.load_graphic(image.as_deref(), animated) {
+                        if let Err(error) =
+                            sprite.load_graphic(image.as_deref(), animated, grid_x, grid_y)
+                        {
                             eprintln!("Lua sprite graphic reload error [{tag}]: {error}");
+                        }
+                    }
+                }
+                LuaSpriteCommand::LoadFrames {
+                    tag,
+                    image,
+                    sprite_type,
+                } => {
+                    if let Some(sprite) =
+                        self.luaSprites.iter_mut().find(|sprite| sprite.tag == tag)
+                    {
+                        if let Err(error) = sprite.load_frames(&image, &sprite_type) {
+                            eprintln!("Lua sprite frames load error [{tag}]: {error}");
+                        }
+                    }
+                }
+                LuaSpriteCommand::LoadMultipleFrames { tag, images } => {
+                    if let Some(sprite) =
+                        self.luaSprites.iter_mut().find(|sprite| sprite.tag == tag)
+                    {
+                        if let Err(error) = sprite.load_multiple_frames(&images) {
+                            eprintln!("Lua sprite multi-frame load error [{tag}]: {error}");
                         }
                     }
                 }
@@ -4465,6 +4506,9 @@ impl PlayState {
                     LuaSubstateCommand::ExitSong { skip_transition } => {
                         self.luaSongAction = Some(LuaSongAction::Exit { skip_transition });
                     }
+                    LuaSubstateCommand::LoadSong { name, difficulty } => {
+                        self.luaSongAction = Some(LuaSongAction::LoadSong { name, difficulty });
+                    }
                 }
             }
         }
@@ -5095,6 +5139,16 @@ impl PlayState {
                         self.pendingLuaPrecacheImages.push(image);
                     }
                 }
+                LuaGameplayCommand::AddCharacterToList { name, role } => {
+                    let key = (role, name);
+                    if self.preloadedCharacters.len() < 64
+                        && self.pendingCharacterPreloads.len() < 64
+                        && !self.preloadedCharacters.contains_key(&key)
+                        && !self.pendingCharacterPreloads.contains(&key)
+                    {
+                        self.pendingCharacterPreloads.push(key);
+                    }
+                }
             }
         }
     }
@@ -5482,6 +5536,41 @@ impl PlayState {
         }
     }
 
+    /// Loads characters queued by addCharacterToList so Change Character can
+    /// reuse their decoded textures instead of stalling on the event frame.
+    async fn process_pending_character_preloads(&mut self) {
+        let pending = std::mem::take(&mut self.pendingCharacterPreloads);
+        for (role, name) in pending {
+            let key = (role, name.clone());
+            if self.preloadedCharacters.contains_key(&key) || self.preloadedCharacters.len() >= 64 {
+                continue;
+            }
+            let (position, scroll_factor) = self.character_placement(role, &name);
+            if let Some(character) = CharacterSprite::load(
+                &name,
+                position,
+                role == 0,
+                scroll_factor,
+                self.ClientPrefs.data.antialiasing,
+            )
+            .await
+            {
+                self.preloadedCharacters.insert(key, character);
+            }
+        }
+    }
+
+    fn character_placement(&self, role: u8, character_id: &str) -> (macroquad::math::Vec2, f32) {
+        let stage = &self.camera.stageData;
+        let character_is_gf = character_id.to_ascii_lowercase().starts_with("gf");
+        match role {
+            0 => (vec2(stage.boyfriend.x, stage.boyfriend.y), 1.0),
+            1 if character_is_gf => (vec2(stage.girlfriend.x, stage.girlfriend.y), 0.95),
+            1 => (vec2(stage.opponent.x, stage.opponent.y), 1.0),
+            _ => (vec2(stage.girlfriend.x, stage.girlfriend.y), 0.95),
+        }
+    }
+
     fn prepare_lua_chart_events(&mut self) {
         let mut prepared = Vec::with_capacity(self.cameraEvents.len());
         for mut event in std::mem::take(&mut self.cameraEvents) {
@@ -5596,6 +5685,8 @@ impl PlayState {
         self.scriptSpriteApi.clear();
         self.scriptBridge.clear_lua_sprites();
         self.luaSprites.clear();
+        self.preloadedCharacters.clear();
+        self.pendingCharacterPreloads.clear();
         self.scriptTextApi.clear();
         self.luaTexts.clear();
         self.scriptRustApi.clear();
@@ -7839,27 +7930,28 @@ impl PlayState {
             other => other.parse::<usize>().unwrap_or(0).min(2),
         };
 
-        let stage = self.camera.stageData.clone();
-        let character_is_gf = character_id.to_ascii_lowercase().starts_with("gf");
-        let (position, scroll_factor) = match role {
-            0 => (vec2(stage.boyfriend.x, stage.boyfriend.y), 1.0),
-            1 if character_is_gf => (vec2(stage.girlfriend.x, stage.girlfriend.y), 0.95),
-            1 => (vec2(stage.opponent.x, stage.opponent.y), 1.0),
-            _ => (vec2(stage.girlfriend.x, stage.girlfriend.y), 0.95),
-        };
-
-        let Some(mut character) = CharacterSprite::load(
-            character_id,
-            position,
-            role == 0,
-            scroll_factor,
-            self.ClientPrefs.data.antialiasing,
-        )
-        .await
-        else {
-            // Missing character assets are ignored rather than replacing the
-            // currently visible character with an invalid fallback.
-            return;
+        let (position, scroll_factor) = self.character_placement(role as u8, character_id);
+        let preloaded = self
+            .preloadedCharacters
+            .get(&(role as u8, character_id.to_string()))
+            .cloned();
+        let mut character = if let Some(character) = preloaded {
+            character
+        } else {
+            let Some(character) = CharacterSprite::load(
+                character_id,
+                position,
+                role == 0,
+                scroll_factor,
+                self.ClientPrefs.data.antialiasing,
+            )
+            .await
+            else {
+                // Missing character assets are ignored rather than replacing
+                // the currently visible character with an invalid fallback.
+                return;
+            };
+            character
         };
         if role == 2 {
             character.dance_every_num_beats = self.gfSpeed.max(1);
@@ -9125,6 +9217,7 @@ impl PlayState {
         );
         self.process_pending_lua_events().await;
         self.process_pending_lua_sounds().await;
+        self.process_pending_character_preloads().await;
     }
 
     /// Starts Psych's camGame draw pass for stages, characters and world objects.

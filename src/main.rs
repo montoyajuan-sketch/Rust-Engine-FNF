@@ -2938,6 +2938,114 @@ async fn main() {
                     }
                     continue;
                 }
+                LuaSongAction::LoadSong { name, difficulty } => {
+                    // Psych: an empty name keeps the current song and -1 (or
+                    // null) keeps the current difficulty. Positive indices
+                    // address the week's Difficulty.list.
+                    let song_name = if name.trim().is_empty() {
+                        play_state.songName.clone()
+                    } else {
+                        name.trim().to_string()
+                    };
+                    let difficulty_name = match difficulty.filter(|index| *index >= 0) {
+                        Some(index) => {
+                            let names = states::freeplay::difficulty_names_for_song(&song_name);
+                            names
+                                .get(index as usize)
+                                .cloned()
+                                .or_else(|| {
+                                    ["Easy", "Normal", "Hard"]
+                                        .get(index as usize)
+                                        .map(|name| (*name).to_string())
+                                })
+                                .unwrap_or_else(|| play_state.difficultyName.clone())
+                        }
+                        None => play_state.difficultyName.clone(),
+                    };
+                    let Some(chart_path) =
+                        states::freeplay::resolve_song_chart(&song_name, &difficulty_name)
+                    else {
+                        eprintln!(
+                            "Lua loadSong failed: no chart for '{song_name}' ({difficulty_name})"
+                        );
+                        continue;
+                    };
+
+                    if online_game_active {
+                        online_menu = None;
+                        play_state.onlineRoleOpponent = false;
+                        play_state.onlineMultiplayer = false;
+                        play_state.onlineHostSkin = None;
+                        play_state.onlineGuestSkin = None;
+                        play_state.onlineHostSkinAsPlayer = false;
+                        online_game_active = false;
+                        if let Some(previous) = online_previous_gameplay_prefs.take() {
+                            previous.restore(&mut play_state.ClientPrefs.data);
+                            let _ = play_state.ClientPrefs.data.save();
+                        }
+                    }
+
+                    let previous_chart_path = play_state.chartPath.clone();
+                    transition_gameplay(&mut play_state, &mut loading_screen, WipeDirection::Cover)
+                        .await;
+                    play_state.stopSongAudio();
+                    loading_screen.draw(&format!("LOADING {}...", song_name.to_uppercase()), 0.05);
+                    pace_frame();
+                    next_frame().await;
+
+                    match play_state
+                        .loadSongFromJsonWithLoading(&chart_path, &loading_screen)
+                        .await
+                    {
+                        Ok(()) => {
+                            loading_screen.draw("READY!", 1.0);
+                            pace_frame();
+                            next_frame().await;
+                            in_freeplay = false;
+                            transition_gameplay(
+                                &mut play_state,
+                                &mut loading_screen,
+                                WipeDirection::Reveal,
+                            )
+                            .await;
+                        }
+                        Err(error) => {
+                            eprintln!("Lua loadSong failed for '{song_name}': {error}");
+                            let restored = match previous_chart_path {
+                                Some(previous) => play_state
+                                    .loadSongFromJsonWithLoading(&previous, &loading_screen)
+                                    .await
+                                    .is_ok(),
+                                None => false,
+                            };
+                            if restored {
+                                in_freeplay = false;
+                                transition_gameplay(
+                                    &mut play_state,
+                                    &mut loading_screen,
+                                    WipeDirection::Reveal,
+                                )
+                                .await;
+                            } else {
+                                freeplay.status = format!("loadSong failed: {error}");
+                                ensure_freeplay_ready(
+                                    &mut freeplay,
+                                    &mut freeplay_loaded,
+                                    &mut menu_music,
+                                )
+                                .await;
+                                in_freeplay = true;
+                                transition_freeplay(
+                                    &mut freeplay,
+                                    &mut loading_screen,
+                                    WipeDirection::Reveal,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 LuaSongAction::OpenOptions => {
                     transition_gameplay(&mut play_state, &mut loading_screen, WipeDirection::Cover)
                         .await;

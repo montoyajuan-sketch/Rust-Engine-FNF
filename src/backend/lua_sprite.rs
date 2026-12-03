@@ -7,6 +7,7 @@ use crate::backend::lua_property_bridge::LuaPropertyBridge;
 use crate::backend::mod_support;
 use crate::backend::script_runtime::{ScriptManager, ScriptValue};
 use crate::objects::NoteAtlas;
+use crate::objects::note_atlas::AtlasFrame;
 use macroquad::prelude::*;
 use mlua::{Lua, Value, Variadic};
 use std::collections::{HashMap, HashSet};
@@ -25,6 +26,17 @@ pub enum LuaSpriteCommand {
         tag: String,
         image: Option<String>,
         animated: bool,
+        grid_x: u16,
+        grid_y: u16,
+    },
+    LoadFrames {
+        tag: String,
+        image: String,
+        sprite_type: String,
+    },
+    LoadMultipleFrames {
+        tag: String,
+        images: Vec<String>,
     },
     Add {
         tag: String,
@@ -235,7 +247,19 @@ impl LuaSpriteApi {
                         return Ok(false);
                     }
                     let image = string_arg(&args, 1).filter(|value| !value.trim().is_empty());
-                    let animated = boolean_arg(&args, 2).unwrap_or(false);
+                    // Psych's third argument is gridX, not an animation flag.
+                    // Booleans are still accepted for older scripts that used
+                    // this engine's previous signature.
+                    let legacy_animated = boolean_arg(&args, 2).unwrap_or(false);
+                    let grid_x = number_arg(&args, 2)
+                        .unwrap_or(0.0)
+                        .max(0.0)
+                        .min(u16::MAX as f32) as u16;
+                    let grid_y = number_arg(&args, 3)
+                        .unwrap_or(0.0)
+                        .max(0.0)
+                        .min(u16::MAX as f32) as u16;
+                    let animated = legacy_animated || grid_x > 0 || grid_y > 0;
                     if let Some(properties) = sprite_properties.as_ref() {
                         let (width, height) = sprite_image_dimensions(image.as_deref());
                         properties.set_lua_sprite_dimensions(&tag, width, height);
@@ -250,7 +274,86 @@ impl LuaSpriteApi {
                             tag,
                             image,
                             animated,
+                            grid_x,
+                            grid_y,
                         },
+                    );
+                    Ok(true)
+                })?,
+            )?;
+
+            let commands = Arc::clone(&shared);
+            let objects = Arc::clone(&shared_objects);
+            let sprite_properties = property_bridge.clone();
+            lua.globals().set(
+                "loadFrames",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    let Some(tag) = string_arg(&args, 0) else {
+                        return Ok(false);
+                    };
+                    let tag = sanitize_tag(&tag);
+                    let exists = objects
+                        .lock()
+                        .map(|items| items.contains(&tag))
+                        .unwrap_or(false);
+                    let Some(image) = string_arg(&args, 1).filter(|value| !value.trim().is_empty())
+                    else {
+                        return Ok(false);
+                    };
+                    if !exists {
+                        return Ok(false);
+                    }
+                    let sprite_type = string_arg(&args, 2)
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or_else(|| "auto".to_string());
+                    if let Some(properties) = sprite_properties.as_ref() {
+                        let (width, height) = sprite_image_dimensions(Some(&image));
+                        properties.set_lua_sprite_dimensions(&tag, width, height);
+                        let source = sprite_image_path(&image).ok();
+                        properties.set_lua_sprite_image(&tag, source.as_deref());
+                    }
+                    push_command(
+                        &commands,
+                        LuaSpriteCommand::LoadFrames {
+                            tag,
+                            image,
+                            sprite_type,
+                        },
+                    );
+                    Ok(true)
+                })?,
+            )?;
+
+            let commands = Arc::clone(&shared);
+            let objects = Arc::clone(&shared_objects);
+            let sprite_properties = property_bridge.clone();
+            lua.globals().set(
+                "loadMultipleFrames",
+                lua.create_function(move |_lua, args: Variadic<Value>| {
+                    let Some(tag) = string_arg(&args, 0) else {
+                        return Ok(false);
+                    };
+                    let tag = sanitize_tag(&tag);
+                    let exists = objects
+                        .lock()
+                        .map(|items| items.contains(&tag))
+                        .unwrap_or(false);
+                    let images = string_list_arg(args.get(1));
+                    if !exists || images.is_empty() {
+                        return Ok(false);
+                    }
+                    if let Some(properties) = sprite_properties.as_ref() {
+                        let (width, height) =
+                            sprite_image_dimensions(images.first().map(String::as_str));
+                        properties.set_lua_sprite_dimensions(&tag, width, height);
+                        let source = images
+                            .first()
+                            .and_then(|image| sprite_image_path(image).ok());
+                        properties.set_lua_sprite_image(&tag, source.as_deref());
+                    }
+                    push_command(
+                        &commands,
+                        LuaSpriteCommand::LoadMultipleFrames { tag, images },
                     );
                     Ok(true)
                 })?,
@@ -893,6 +996,20 @@ fn number_arg(args: &[Value], index: usize) -> Option<f32> {
     }
 }
 
+fn string_list_arg(value: Option<&Value>) -> Vec<String> {
+    let Some(Value::Table(table)) = value else {
+        return Vec::new();
+    };
+    table
+        .clone()
+        .sequence_values::<String>()
+        .filter_map(Result::ok)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .take(256)
+        .collect()
+}
+
 fn indices_arg(value: Option<&Value>) -> Vec<usize> {
     match value {
         Some(Value::String(value)) => value
@@ -925,8 +1042,14 @@ fn sanitize_tag(tag: &str) -> String {
 }
 
 #[derive(Clone, Debug)]
+struct LuaSpriteFrame {
+    frame: crate::objects::note_atlas::AtlasFrame,
+    texture_index: usize,
+}
+
+#[derive(Clone, Debug)]
 struct LuaSpriteAnimation {
-    frames: Vec<crate::objects::note_atlas::AtlasFrame>,
+    frames: Vec<LuaSpriteFrame>,
     framerate: f32,
     looped: bool,
     reverse: bool,
@@ -937,8 +1060,8 @@ struct LuaSpriteAnimation {
 
 pub struct LuaSprite {
     pub tag: String,
-    texture: Texture2D,
-    atlas: Option<NoteAtlas>,
+    textures: Vec<Texture2D>,
+    atlas_frames: Vec<LuaSpriteFrame>,
     animations: HashMap<String, LuaSpriteAnimation>,
     current_animation: Option<String>,
     pub x: f32,
@@ -970,28 +1093,19 @@ impl LuaSprite {
         y: f32,
         _animated: bool,
     ) -> Result<Self, String> {
-        let texture = if let Some(image) = image {
-            let logical_path = sprite_image_path(image)?;
-            let bytes = mod_support::read_asset_bytes(&logical_path)
-                .map_err(|error| format!("No se pudo leer {logical_path}: {error}"))?;
-            if bytes.len() > 16 * 1024 * 1024 {
-                return Err(format!(
-                    "La imagen Lua supera el límite de 16 MiB: {logical_path}"
-                ));
-            }
-            let decoded = Image::from_file_with_format(&bytes, None)
-                .map_err(|error| format!("No se pudo decodificar {logical_path}: {error}"))?;
-            Texture2D::from_image(&decoded)
+        let (textures, atlas_frames) = if let Some(image) = image {
+            let texture = decode_sprite_texture(image)?;
+            let atlas_frames = load_sprite_atlas(image)
+                .map(|atlas| atlas_frames_with_texture(&atlas, 0))
+                .unwrap_or_default();
+            (vec![texture], atlas_frames)
         } else {
-            Texture2D::from_rgba8(1, 1, &[255, 255, 255, 255])
+            (vec![solid_sprite_texture()], Vec::new())
         };
-        texture.set_filter(FilterMode::Linear);
-
-        let atlas = image.and_then(load_sprite_atlas);
-        Ok(Self {
+        let mut sprite = Self {
             tag,
-            texture,
-            atlas,
+            textures,
+            atlas_frames,
             animations: HashMap::new(),
             current_animation: None,
             x,
@@ -1013,33 +1127,135 @@ impl LuaSprite {
             in_front: false,
             antialiasing: true,
             blend_mode: "normal".to_string(),
-        })
+        };
+        sprite.apply_filter();
+        Ok(sprite)
     }
 
     /// Replaces a sprite's texture/atlas without resetting its position, camera,
     /// visibility, blend mode, or other display properties (Psych loadGraphic).
-    pub fn load_graphic(&mut self, image: Option<&str>, _animated: bool) -> Result<(), String> {
-        let texture = if let Some(image) = image {
-            let logical_path = sprite_image_path(image)?;
-            let bytes = mod_support::read_asset_bytes(&logical_path)
-                .map_err(|error| format!("No se pudo leer {logical_path}: {error}"))?;
-            if bytes.len() > 16 * 1024 * 1024 {
-                return Err(format!(
-                    "La imagen Lua supera el límite de 16 MiB: {logical_path}"
-                ));
-            }
-            let decoded = Image::from_file_with_format(&bytes, None)
-                .map_err(|error| format!("No se pudo decodificar {logical_path}: {error}"))?;
-            Texture2D::from_image(&decoded)
-        } else {
-            Texture2D::from_rgba8(1, 1, &[255, 255, 255, 255])
+    /// `grid_x`/`grid_y` turn a flat sprite sheet into Flixel-style grid frames.
+    pub fn load_graphic(
+        &mut self,
+        image: Option<&str>,
+        _animated: bool,
+        grid_x: u16,
+        grid_y: u16,
+    ) -> Result<(), String> {
+        let texture = match image {
+            Some(image) => decode_sprite_texture(image)?,
+            None => solid_sprite_texture(),
         };
-        texture.set_filter(FilterMode::Linear);
-        self.texture = texture;
-        self.atlas = image.and_then(load_sprite_atlas);
+        let atlas_frames = match image {
+            Some(_) if grid_x > 0 || grid_y > 0 => grid_frames(&texture, grid_x, grid_y)
+                .into_iter()
+                .map(|frame| LuaSpriteFrame {
+                    frame,
+                    texture_index: 0,
+                })
+                .collect(),
+            Some(image) => load_sprite_atlas(image)
+                .map(|atlas| atlas_frames_with_texture(&atlas, 0))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.textures = vec![texture];
+        self.atlas_frames = atlas_frames;
         self.animations.clear();
         self.current_animation = None;
+        self.apply_filter();
         Ok(())
+    }
+
+    /// Psych loadFrames: replaces the atlas, selecting one loader family.
+    pub fn load_frames(&mut self, image: &str, sprite_type: &str) -> Result<(), String> {
+        let texture = decode_sprite_texture(image)?;
+        self.textures = vec![texture];
+        self.atlas_frames = load_sprite_atlas_with_type(image, sprite_type)
+            .map(|atlas| atlas_frames_with_texture(&atlas, 0))
+            .unwrap_or_default();
+        self.animations.clear();
+        self.current_animation = None;
+        self.apply_filter();
+        Ok(())
+    }
+
+    /// Psych loadMultipleFrames: builds one frame list from several atlas
+    /// images while keeping each frame tied to its source texture.
+    pub fn load_multiple_frames(&mut self, images: &[String]) -> Result<(), String> {
+        let mut textures = Vec::new();
+        let mut atlas_frames = Vec::new();
+        for image in images.iter().take(256) {
+            let texture = match decode_sprite_texture(image) {
+                Ok(texture) => texture,
+                Err(error) => {
+                    if textures.is_empty() {
+                        return Err(error);
+                    }
+                    eprintln!("Lua loadMultipleFrames skipped [{image}]: {error}");
+                    continue;
+                }
+            };
+            let texture_index = textures.len();
+            match load_sprite_atlas(image) {
+                Some(atlas) => {
+                    atlas_frames.extend(atlas_frames_with_texture(&atlas, texture_index))
+                }
+                None => {
+                    // Flixel requires an atlas for this call; accepting a plain
+                    // image as a single frame keeps mods working instead of
+                    // silently producing an unusable sprite.
+                    let name = std::path::Path::new(image)
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| format!("frame_{texture_index}"));
+                    atlas_frames.push(LuaSpriteFrame {
+                        frame: AtlasFrame {
+                            name,
+                            source: Rect::new(0.0, 0.0, texture.width(), texture.height()),
+                            frame_x: 0.0,
+                            frame_y: 0.0,
+                            frame_width: texture.width(),
+                            frame_height: texture.height(),
+                            rotated: false,
+                        },
+                        texture_index,
+                    });
+                }
+            }
+            textures.push(texture);
+        }
+        if textures.is_empty() {
+            return Err("loadMultipleFrames no recibió imágenes válidas".to_string());
+        }
+        self.textures = textures;
+        self.atlas_frames = atlas_frames;
+        self.animations.clear();
+        self.current_animation = None;
+        self.apply_filter();
+        Ok(())
+    }
+
+    fn apply_filter(&self) {
+        let filter = if self.antialiasing {
+            FilterMode::Linear
+        } else {
+            FilterMode::Nearest
+        };
+        for texture in &self.textures {
+            texture.set_filter(filter);
+        }
+    }
+
+    fn frames_matching_prefix(&self, prefix: &str) -> Vec<LuaSpriteFrame> {
+        let mut frames: Vec<LuaSpriteFrame> = self
+            .atlas_frames
+            .iter()
+            .filter(|frame| frame.frame.matches_prefix(prefix))
+            .cloned()
+            .collect();
+        frames.sort_by_key(|frame| crate::objects::note_atlas::trailing_number(&frame.frame.name));
+        frames
     }
 
     pub fn add_animation(
@@ -1049,32 +1265,11 @@ impl LuaSprite {
         framerate: f32,
         looped: bool,
     ) -> bool {
-        let Some(atlas) = self.atlas.as_ref() else {
-            return false;
-        };
-        let frames = atlas
-            .frames_by_prefix(prefix)
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        let frames = self.frames_matching_prefix(prefix);
         if frames.is_empty() {
             return false;
         }
-        self.animations.insert(
-            name.clone(),
-            LuaSpriteAnimation {
-                frames,
-                framerate: framerate.max(0.1),
-                looped,
-                reverse: false,
-                frame_index: 0,
-                accumulator: 0.0,
-                finished: false,
-            },
-        );
-        if self.current_animation.is_none() {
-            self.play_animation(&name, true, false, 0);
-        }
+        self.insert_animation(name, frames, framerate, looped);
         true
     }
 
@@ -1086,13 +1281,10 @@ impl LuaSprite {
         framerate: f32,
         looped: bool,
     ) -> bool {
-        let Some(atlas) = self.atlas.as_ref() else {
-            return false;
-        };
-        let source = atlas.frames_by_prefix(prefix);
+        let source = self.frames_matching_prefix(prefix);
         let frames = indices
             .iter()
-            .filter_map(|index| source.get(*index).copied().cloned())
+            .filter_map(|index| source.get(*index).cloned())
             .collect::<Vec<_>>();
         if frames.is_empty() {
             return false;
@@ -1110,12 +1302,9 @@ impl LuaSprite {
         framerate: f32,
         looped: bool,
     ) -> bool {
-        let Some(atlas) = self.atlas.as_ref() else {
-            return false;
-        };
         let frames = frame_indices
             .iter()
-            .filter_map(|index| atlas.frame_at(*index).cloned())
+            .filter_map(|index| self.atlas_frames.get(*index).cloned())
             .collect::<Vec<_>>();
         if frames.is_empty() {
             return false;
@@ -1127,7 +1316,7 @@ impl LuaSprite {
     fn insert_animation(
         &mut self,
         name: String,
-        frames: Vec<crate::objects::note_atlas::AtlasFrame>,
+        frames: Vec<LuaSpriteFrame>,
         framerate: f32,
         looped: bool,
     ) {
@@ -1275,11 +1464,7 @@ impl LuaSprite {
             }),
             "antialiasing" => boolean_value(value).is_some_and(|value| {
                 self.antialiasing = value;
-                self.texture.set_filter(if value {
-                    FilterMode::Linear
-                } else {
-                    FilterMode::Nearest
-                });
+                self.apply_filter();
                 true
             }),
             "flipX" => boolean_value(value).is_some_and(|value| {
@@ -1346,8 +1531,13 @@ impl LuaSprite {
             .as_ref()
             .and_then(|name| self.animations.get(name))
             .and_then(|animation| animation.frames.get(animation.frame_index))
-            .map(|frame| (frame.frame_width, frame.frame_height))
-            .unwrap_or((self.texture.width(), self.texture.height()))
+            .map(|frame| (frame.frame.frame_width, frame.frame.frame_height))
+            .or_else(|| {
+                self.textures
+                    .first()
+                    .map(|texture| (texture.width(), texture.height()))
+            })
+            .unwrap_or((1.0, 1.0))
     }
 
     pub fn draw(&self, camera: Option<&crate::objects::GameCamera>) {
@@ -1382,34 +1572,41 @@ impl LuaSprite {
         });
 
         if let Some(frame) = frame {
+            let Some(texture) = self
+                .textures
+                .get(frame.texture_index)
+                .or_else(|| self.textures.first())
+            else {
+                return;
+            };
             let destination = vec2(
-                (frame.frame_width * self.scale_x).abs().max(0.01),
-                (frame.frame_height * self.scale_y).abs().max(0.01),
+                (frame.frame.frame_width * self.scale_x).abs().max(0.01),
+                (frame.frame.frame_height * self.scale_y).abs().max(0.01),
             );
             draw_texture_ex(
-                &self.texture,
-                x + frame.frame_x * self.scale_x,
-                y + frame.frame_y * self.scale_y,
+                texture,
+                x + frame.frame.frame_x * self.scale_x,
+                y + frame.frame.frame_y * self.scale_y,
                 tint,
                 DrawTextureParams {
                     dest_size: Some(destination),
-                    source: Some(frame.source),
+                    source: Some(frame.frame.source),
                     rotation: self.angle.to_radians(),
                     flip_x: self.flip_x,
                     flip_y: self.flip_y,
                     pivot: None,
                 },
             );
-        } else {
+        } else if let Some(texture) = self.textures.first() {
             draw_texture_ex(
-                &self.texture,
+                texture,
                 x,
                 y,
                 tint,
                 DrawTextureParams {
                     dest_size: Some(vec2(
-                        (self.texture.width() * self.scale_x).abs().max(0.01),
-                        (self.texture.height() * self.scale_y).abs().max(0.01),
+                        (texture.width() * self.scale_x).abs().max(0.01),
+                        (texture.height() * self.scale_y).abs().max(0.01),
                     )),
                     source: None,
                     rotation: self.angle.to_radians(),
@@ -1423,13 +1620,7 @@ impl LuaSprite {
     }
 
     pub fn screen_center(&mut self, axes: &str, screen_width: f32, screen_height: f32) {
-        let frame_size = self
-            .current_animation
-            .as_ref()
-            .and_then(|name| self.animations.get(name))
-            .and_then(|animation| animation.frames.get(animation.frame_index))
-            .map(|frame| (frame.frame_width, frame.frame_height))
-            .unwrap_or((self.texture.width(), self.texture.height()));
+        let frame_size = self.frame_size();
         let width = frame_size.0 * self.scale_x.abs();
         let height = frame_size.1 * self.scale_y.abs();
         match axes.trim().to_ascii_lowercase().as_str() {
@@ -1446,16 +1637,9 @@ impl LuaSprite {
         if width <= 0.0 && height <= 0.0 {
             return;
         }
-        let (base_width, base_height) = self
-            .current_animation
-            .as_ref()
-            .and_then(|name| self.animations.get(name))
-            .and_then(|animation| animation.frames.get(animation.frame_index))
-            .map(|frame| (frame.frame_width.max(1.0), frame.frame_height.max(1.0)))
-            .unwrap_or((
-                self.texture.width().max(1.0),
-                self.texture.height().max(1.0),
-            ));
+        let (base_width, base_height) = self.frame_size();
+        let base_width = base_width.max(1.0);
+        let base_height = base_height.max(1.0);
         let proportional_scale = if width > 0.0 {
             width / base_width
         } else {
@@ -1485,10 +1669,11 @@ impl LuaSprite {
         for _ in 0..width as usize * height as usize {
             bytes.extend_from_slice(&pixel);
         }
-        self.texture = Texture2D::from_rgba8(width, height, &bytes);
-        self.atlas = None;
+        self.textures = vec![Texture2D::from_rgba8(width, height, &bytes)];
+        self.atlas_frames.clear();
         self.animations.clear();
         self.current_animation = None;
+        self.apply_filter();
     }
 }
 
@@ -1572,13 +1757,30 @@ fn sprite_image_dimensions(image: Option<&str>) -> (f32, f32) {
 }
 
 fn load_sprite_atlas(image: &str) -> Option<NoteAtlas> {
+    load_sprite_atlas_with_type(image, "auto")
+}
+
+/// Psych loadFrames loader families. "auto" follows Paths.getAtlas(), which
+/// checks Sparrow XML, TexturePacker JSON and finally the packer TXT file.
+fn load_sprite_atlas_with_type(image: &str, sprite_type: &str) -> Option<NoteAtlas> {
+    let extensions: &[&str] = match sprite_type
+        .trim()
+        .to_ascii_lowercase()
+        .replace(' ', "")
+        .as_str()
+    {
+        "sparrow" | "sparrowatlas" | "sparrowv2" => &["xml"],
+        "packer" | "packeratlas" | "pac" => &["txt"],
+        "aseprite" | "ase" | "json" | "jsoni8" => &["json"],
+        _ => &["xml", "json", "txt"],
+    };
     let image_path = sprite_image_path(image).ok()?;
     let base = std::path::Path::new(&image_path).with_extension("");
-    for extension in ["xml", "txt", "json"] {
+    for extension in extensions {
         let mut atlas_path = base.clone();
         atlas_path.set_extension(extension);
         if let Ok(raw) = mod_support::read_asset_text(&atlas_path) {
-            let atlas = match extension {
+            let atlas = match *extension {
                 "xml" => NoteAtlas::from_xml(&raw),
                 "txt" => NoteAtlas::from_packer_txt(&raw),
                 _ => NoteAtlas::from_texture_packer_json(&raw),
@@ -1589,6 +1791,79 @@ fn load_sprite_atlas(image: &str) -> Option<NoteAtlas> {
         }
     }
     None
+}
+
+fn decode_sprite_texture(image: &str) -> Result<Texture2D, String> {
+    let logical_path = sprite_image_path(image)?;
+    let bytes = mod_support::read_asset_bytes(&logical_path)
+        .map_err(|error| format!("No se pudo leer {logical_path}: {error}"))?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err(format!(
+            "La imagen Lua supera el límite de 16 MiB: {logical_path}"
+        ));
+    }
+    let decoded = Image::from_file_with_format(&bytes, None)
+        .map_err(|error| format!("No se pudo decodificar {logical_path}: {error}"))?;
+    let texture = Texture2D::from_image(&decoded);
+    texture.set_filter(FilterMode::Linear);
+    Ok(texture)
+}
+
+fn solid_sprite_texture() -> Texture2D {
+    Texture2D::from_rgba8(1, 1, &[255, 255, 255, 255])
+}
+
+fn atlas_frames_with_texture(atlas: &NoteAtlas, texture_index: usize) -> Vec<LuaSpriteFrame> {
+    atlas
+        .frames()
+        .iter()
+        .cloned()
+        .map(|frame| LuaSpriteFrame {
+            frame,
+            texture_index,
+        })
+        .collect()
+}
+
+/// FlxSprite.loadGraphic(..., true, gridX, gridY) slices the sheet row by row
+/// and names the frames frame_0000, frame_0001, ... like FlxAtlasFrames.
+fn grid_frames(texture: &Texture2D, grid_x: u16, grid_y: u16) -> Vec<AtlasFrame> {
+    let frame_width = if grid_x > 0 {
+        grid_x as f32
+    } else {
+        texture.width()
+    };
+    let frame_height = if grid_y > 0 {
+        grid_y as f32
+    } else {
+        texture.height()
+    };
+    if frame_width <= 0.0 || frame_height <= 0.0 {
+        return Vec::new();
+    }
+    let columns = (texture.width() / frame_width).floor().max(0.0) as usize;
+    let rows = (texture.height() / frame_height).floor().max(0.0) as usize;
+    let mut frames = Vec::with_capacity(columns.saturating_mul(rows));
+    for row in 0..rows {
+        for column in 0..columns {
+            let index = row * columns + column;
+            frames.push(AtlasFrame {
+                name: format!("frame_{index:04}"),
+                source: Rect::new(
+                    column as f32 * frame_width,
+                    row as f32 * frame_height,
+                    frame_width,
+                    frame_height,
+                ),
+                frame_x: 0.0,
+                frame_y: 0.0,
+                frame_width,
+                frame_height,
+                rotated: false,
+            });
+        }
+    }
+    frames
 }
 
 fn parse_color(value: &str) -> Color {
@@ -1880,7 +2155,7 @@ mod tests {
         ));
         assert!(matches!(
             commands.get(18),
-            Some(LuaSpriteCommand::LoadGraphic { tag, image: Some(image), animated: false })
+            Some(LuaSpriteCommand::LoadGraphic { tag, image: Some(image), animated: false, grid_x: 0, grid_y: 0 })
                 if tag == "sky" && image == "alternate-background"
         ));
         assert!(matches!(
@@ -1989,6 +2264,72 @@ mod tests {
         assert!(matches!(
             commands.get(9),
             Some(LuaSpriteCommand::SetCamera { camera, .. }) if camera == "hud"
+        ));
+    }
+
+    #[test]
+    fn load_frames_and_multi_frames_follow_psych_signatures() {
+        let directory = TestDirectory::new();
+        let script_path = directory.0.join("sprite_frames.lua");
+        fs::write(
+            &script_path,
+            r#"
+                makeLuaSprite('sheet', 'characters/bf', 0, 0)
+                grid_ok = loadGraphic('sheet', 'characters/bf', 32, 48)
+                frames_ok = loadFrames('sheet', 'characters/bf', 'sparrow')
+                multi_ok = loadMultipleFrames('sheet', {'characters/bf', 'characters/gf'})
+                empty_ok = loadMultipleFrames('sheet', {})
+                missing_ok = loadFrames('missing', 'characters/bf')
+            "#,
+        )
+        .unwrap();
+
+        let api = LuaSpriteApi::default();
+        let mut manager = ScriptManager::new(ScriptRuntimeConfig::default());
+        api.register_api(&mut manager);
+        assert!(manager.load_script(&script_path).unwrap());
+
+        let script = &manager.scripts()[0];
+        for name in ["grid_ok", "frames_ok", "multi_ok"] {
+            assert_eq!(
+                script.get_global(name).unwrap(),
+                ScriptValue::Boolean(true),
+                "{name}"
+            );
+        }
+        for name in ["empty_ok", "missing_ok"] {
+            assert_eq!(
+                script.get_global(name).unwrap(),
+                ScriptValue::Boolean(false),
+                "{name}"
+            );
+        }
+
+        let commands = api.take_commands();
+        assert_eq!(commands.len(), 4);
+        assert!(matches!(
+            commands.get(1),
+            Some(LuaSpriteCommand::LoadGraphic {
+                tag,
+                image: Some(image),
+                animated: true,
+                grid_x: 32,
+                grid_y: 48,
+            }) if tag == "sheet" && image == "characters/bf"
+        ));
+        assert!(matches!(
+            commands.get(2),
+            Some(LuaSpriteCommand::LoadFrames { tag, image, sprite_type })
+                if tag == "sheet" && image == "characters/bf" && sprite_type == "sparrow"
+        ));
+        assert!(matches!(
+            commands.get(3),
+            Some(LuaSpriteCommand::LoadMultipleFrames { tag, images })
+                if tag == "sheet"
+                    && images == &vec![
+                        "characters/bf".to_string(),
+                        "characters/gf".to_string()
+                    ]
         ));
     }
 
