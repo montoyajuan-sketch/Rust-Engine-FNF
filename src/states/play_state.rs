@@ -365,6 +365,16 @@ fn script_boolean(value: &ScriptValue) -> Option<bool> {
     }
 }
 
+/// Psych only cancels the caller when a callback returns exactly
+/// `Function_Stop`; `Function_StopLua` stops dispatch, and `Function_StopAll`
+/// additionally stops HScript, but neither cancels the gameplay action.
+fn script_function_stop(value: &ScriptValue) -> bool {
+    matches!(
+        value,
+        ScriptValue::String(text) if text == crate::backend::script_runtime::FUNCTION_STOP
+    )
+}
+
 fn add_character_script_properties(
     properties: &mut HashMap<String, ScriptValue>,
     prefix: &str,
@@ -1345,7 +1355,12 @@ pub struct PlayState {
     pub onlineChartModFolder: String,
     pub songLoaded: bool,
     pub songStarted: bool,
+    /// Stays true from the first successful `startCountdown` until the next
+    /// song load, like Psych's `startedCountdown` flag.
+    pub startedCountdown: bool,
     pub countdownActive: bool,
+    /// Psych exposes `inGameOver` to Lua while the Game Over substate is open.
+    pub inGameOver: bool,
     pub countdownDelayElapsed: f32,
     pub countdownElapsed: f32,
     countdownLastStep: i32,
@@ -1823,7 +1838,9 @@ impl PlayState {
             onlineChartModFolder: String::new(),
             songLoaded: false,
             songStarted: false,
+            startedCountdown: false,
             countdownActive: false,
+            inGameOver: false,
             countdownDelayElapsed: 0.0,
             countdownElapsed: 0.0,
             countdownLastStep: -1,
@@ -2093,7 +2110,7 @@ impl PlayState {
             ),
             (
                 "startedCountdown".to_string(),
-                ScriptValue::Boolean(self.countdownActive || self.songStarted),
+                ScriptValue::Boolean(self.startedCountdown),
             ),
             (
                 "inCutscene".to_string(),
@@ -2129,6 +2146,38 @@ impl PlayState {
                 ScriptValue::Integer(current_step.div_euclid(4)),
             ),
             (
+                "curSection".to_string(),
+                ScriptValue::Integer(self.currentCameraSection as i64),
+            ),
+            (
+                "mustHitSection".to_string(),
+                ScriptValue::Boolean(
+                    self.cameraSections
+                        .get(self.currentCameraSection)
+                        .is_some_and(|section| section.mustHitSection),
+                ),
+            ),
+            (
+                "gfSection".to_string(),
+                ScriptValue::Boolean(
+                    self.cameraSections
+                        .get(self.currentCameraSection)
+                        .is_some_and(|section| section.gfSection),
+                ),
+            ),
+            (
+                "altAnim".to_string(),
+                ScriptValue::Boolean(
+                    self.cameraSections
+                        .get(self.currentCameraSection)
+                        .is_some_and(|section| section.altAnim),
+                ),
+            ),
+            (
+                "inGameOver".to_string(),
+                ScriptValue::Boolean(self.inGameOver),
+            ),
+            (
                 "health".to_string(),
                 ScriptValue::Number(self.health as f64),
             ),
@@ -2143,6 +2192,10 @@ impl PlayState {
             (
                 "songMisses".to_string(),
                 ScriptValue::Integer(self.songMisses as i64),
+            ),
+            (
+                "hits".to_string(),
+                ScriptValue::Integer(self.songHits as i64),
             ),
             (
                 "songHits".to_string(),
@@ -4549,13 +4602,8 @@ impl PlayState {
             return self.luaGameOverCallbackStopped;
         }
         self.luaGameOverCallbackHandled = true;
-        let result = self.dispatch_script_callback_with_options("onGameOver", &[], false);
-        self.luaGameOverCallbackStopped = matches!(
-            result,
-            ScriptValue::String(ref value)
-                if value == crate::backend::script_runtime::FUNCTION_STOP
-                    || value == crate::backend::script_runtime::FUNCTION_STOP_ALL
-        );
+        let result = self.dispatch_script_callback_with_options("onGameOver", &[], true);
+        self.luaGameOverCallbackStopped = script_function_stop(&result);
         self.luaGameOverCallbackStopped
     }
 
@@ -4564,14 +4612,91 @@ impl PlayState {
             return self.luaEndSongCallbackStopped;
         }
         self.luaEndSongCallbackHandled = true;
-        let result = self.dispatch_script_callback_with_options("onEndSong", &[], false);
-        self.luaEndSongCallbackStopped = matches!(
-            result,
-            ScriptValue::String(ref value)
-                if value == crate::backend::script_runtime::FUNCTION_STOP
-                    || value == crate::backend::script_runtime::FUNCTION_STOP_ALL
-        );
+        let result = self.dispatch_script_callback_with_options("onEndSong", &[], true);
+        self.luaEndSongCallbackStopped = script_function_stop(&result);
         self.luaEndSongCallbackStopped
+    }
+
+    /// Psych's `startCountdown`: scripts may cancel the stock countdown by
+    /// returning `Function_Stop`, usually to run a custom one and call
+    /// `startCountdown()` again later.
+    fn begin_countdown_sequence(&mut self) {
+        if !self.songLoaded {
+            return;
+        }
+        if self.startedCountdown {
+            // Psych still dispatches the callback once `startedCountdown` is
+            // set, but returns false and starts nothing.
+            self.dispatch_script_callback("onStartCountdown", &[]);
+            return;
+        }
+
+        self.update_script_globals(-1);
+        let response = self.dispatch_script_callback_with_options("onStartCountdown", &[], true);
+        if script_function_stop(&response) {
+            return;
+        }
+
+        self.startedCountdown = true;
+        self.countdownActive = true;
+        self.countdownDelayElapsed = 0.0;
+        self.countdownElapsed = 0.0;
+        self.countdownLastStep = -1;
+        self.songPosition = countdown_start_position_ms(self.crochet, self.playbackRate);
+        self.paused = false;
+
+        self.update_script_globals(-1);
+        self.dispatch_script_callback("onCountdownStarted", &[]);
+        // Psych selects the first camera section before the countdown ticks.
+        self.dispatch_on_move_camera();
+        // Psych calls onCountdownTick once per countdown beat (0..4). The
+        // stock READY/SET/GO graphics line up with ticks 1, 2 and 3.
+        self.dispatch_script_callback("onCountdownTick", &[ScriptValue::Integer(0)]);
+    }
+
+    fn dispatch_on_move_camera(&mut self) {
+        // Psych's moveCameraSection returns without a callback when the chart
+        // has no section for the current index.
+        let Some(section) = self.cameraSections.get(self.currentCameraSection) else {
+            return;
+        };
+        let target = if section.gfSection {
+            "gf"
+        } else {
+            let must_hit = if self.ClientPrefs.data.opponentplay {
+                !section.mustHitSection
+            } else {
+                section.mustHitSection
+            };
+            if must_hit { "boyfriend" } else { "dad" }
+        };
+        self.dispatch_script_callback("onMoveCamera", &[ScriptValue::String(target.to_string())]);
+    }
+
+    /// Returns false when a script returned `Function_Stop` from `onPause`.
+    pub fn allow_pause_from_script(&mut self) -> bool {
+        let response = self.dispatch_script_callback_with_options("onPause", &[], true);
+        !script_function_stop(&response)
+    }
+
+    pub fn notify_game_resumed(&mut self) {
+        self.dispatch_script_callback("onResume", &[]);
+    }
+
+    pub fn begin_game_over(&mut self) {
+        self.inGameOver = true;
+        self.update_script_globals(-1);
+        self.dispatch_script_callback("onGameOverStart", &[]);
+    }
+
+    pub fn confirm_game_over(&mut self, retry: bool) {
+        // Psych keeps `inGameOver` true for the callback; the substate (and
+        // its scripts) are destroyed afterwards. Reset it here so a reused
+        // PlayState does not leak the Game Over state into later callbacks.
+        self.update_script_globals(-1);
+        self.dispatch_script_callback("onGameOverConfirm", &[ScriptValue::Boolean(retry)]);
+        self.inGameOver = false;
+        self.update_script_globals(-1);
     }
 
     fn apply_lua_script_commands(&mut self) {
@@ -4945,15 +5070,7 @@ impl PlayState {
                     }
                 }
                 LuaGameplayCommand::StartCountdown => {
-                    if self.songLoaded && !self.songStarted && !self.countdownActive {
-                        self.countdownActive = true;
-                        self.countdownDelayElapsed = 0.0;
-                        self.countdownElapsed = 0.0;
-                        self.countdownLastStep = -1;
-                        self.songPosition =
-                            countdown_start_position_ms(self.crochet, self.playbackRate);
-                        self.paused = false;
-                    }
+                    self.begin_countdown_sequence();
                 }
                 LuaGameplayCommand::EndSong => {
                     if self.songLength > 0.0 {
@@ -6604,14 +6721,16 @@ impl PlayState {
         }
         self.songLoaded = true;
         self.songStarted = false;
+        self.startedCountdown = false;
+        self.inGameOver = false;
         self.lastHealthIconBeat = -1;
         self.iconP1.reset_rotation();
         self.iconP2.reset_rotation();
-        self.countdownActive = true;
+        self.countdownActive = false;
         self.countdownDelayElapsed = 0.0;
         self.countdownElapsed = 0.0;
         self.countdownLastStep = -1;
-        self.songPosition = countdown_start_position_ms(self.crochet, self.playbackRate);
+        self.songPosition = 0.0;
         self.paused = false;
 
         self.timeTxt.text = self.songName.clone();
@@ -6658,6 +6777,9 @@ impl PlayState {
         if let Some(screen) = loading {
             self.preload_lua_video(&loaded_scripts, screen).await;
         }
+        // Psych starts the countdown after `create()` and the song scripts are
+        // loaded, so `onStartCountdown` can still cancel it.
+        self.begin_countdown_sequence();
         Ok(())
     }
 
@@ -6835,8 +6957,9 @@ impl PlayState {
 
     pub async fn hitNote(&mut self, lane: usize) {
         if !self.songLoaded
-            || !self.songStarted
             || self.paused
+            || self.inCutscene
+            || (!self.countdownActive && !self.songStarted)
             || lane > 3
             || self
                 .boyfriendCharacter
@@ -6845,6 +6968,16 @@ impl PlayState {
         {
             return;
         }
+
+        let response = self.dispatch_script_callback_with_options(
+            "onKeyPressPre",
+            &[ScriptValue::Integer(lane as i64)],
+            false,
+        );
+        if script_function_stop(&response) {
+            return;
+        }
+
         let opponent_play = self.ClientPrefs.data.opponentplay;
         let controlled_side = if opponent_play { 0 } else { 1 };
 
@@ -6885,17 +7018,42 @@ impl PlayState {
             .map(|(index, _)| index);
 
         let Some(index) = bestNote else {
-            if !self.ClientPrefs.data.ghostTapping {
+            if self.ClientPrefs.data.ghostTapping {
+                self.dispatch_script_callback("onGhostTap", &[ScriptValue::Integer(lane as i64)]);
+            } else {
                 self.dispatch_script_callback(
                     "noteMissPress",
                     &[ScriptValue::Integer(lane as i64)],
                 );
                 self.register_misses(1, 0.05);
             }
+            self.dispatch_script_callback("onKeyPress", &[ScriptValue::Integer(lane as i64)]);
             return;
         };
 
         self.hit_note_index(index, false, true).await;
+        self.dispatch_script_callback("onKeyPress", &[ScriptValue::Integer(lane as i64)]);
+    }
+
+    /// Psych's `keyReleased` input callback. The strum itself returns to
+    /// static through the regular held-lane update.
+    pub fn key_released(&mut self, lane: usize) {
+        if !self.songLoaded
+            || self.paused
+            || (!self.countdownActive && !self.songStarted)
+            || lane > 3
+        {
+            return;
+        }
+        let response = self.dispatch_script_callback_with_options(
+            "onKeyReleasePre",
+            &[ScriptValue::Integer(lane as i64)],
+            false,
+        );
+        if script_function_stop(&response) {
+            return;
+        }
+        self.dispatch_script_callback("onKeyRelease", &[ScriptValue::Integer(lane as i64)]);
     }
 
     /// Applies one already-selected player-side hit. Botplay calls this with
@@ -6914,14 +7072,6 @@ impl PlayState {
         } else {
             self.ClientPrefs.data.playerLightStrum
         };
-        if light_strum
-            && let Some(strum) = self
-                .strumLineNotes
-                .iter_mut()
-                .find(|strum| strum.player == controlled_side && strum.noteData == lane)
-        {
-            strum.press(true, self.isPixelStage);
-        }
 
         let (
             strumTime,
@@ -6955,6 +7105,31 @@ impl PlayState {
                 note.noteSplashDisabled,
             )
         };
+
+        if !self.ClientPrefs.data.noHitFuncs {
+            let response = self.dispatch_script_callback_with_options(
+                "goodNoteHitPre",
+                &[
+                    ScriptValue::Integer(index as i64),
+                    ScriptValue::Integer(lane as i64),
+                    ScriptValue::String(noteType.clone()),
+                    ScriptValue::Boolean(isSustainNote),
+                ],
+                false,
+            );
+            if script_function_stop(&response) {
+                return false;
+            }
+        }
+
+        if light_strum
+            && let Some(strum) = self
+                .strumLineNotes
+                .iter_mut()
+                .find(|strum| strum.player == controlled_side && strum.noteData == lane)
+        {
+            strum.press(true, self.isPixelStage);
+        }
 
         self.notes[index].wasGoodHit = true;
         self.notes[index].holding = sustainLength > 0.0;
@@ -7999,6 +8174,9 @@ impl PlayState {
 
         self.songPosition = 0.0;
         self.songStarted = true;
+        // Psych's last countdown tick lands on the song start, right before
+        // onSongStart.
+        self.dispatch_script_callback("onCountdownTick", &[ScriptValue::Integer(4)]);
         // Psych dispatches onSongStart immediately after the instrumental begins.
         // Mod videos and other song-start hooks depend on this callback.
         self.dispatch_script_callback("onSongStart", &[]);
@@ -8067,6 +8245,10 @@ impl PlayState {
                     self.countdownAssets
                         .play_tick(self.isPixelStage, countdown_step);
                     self.countdownLastStep = countdown_step as i32;
+                    self.dispatch_script_callback(
+                        "onCountdownTick",
+                        &[ScriptValue::Integer(countdown_step as i64 + 1)],
+                    );
                 }
             }
 
@@ -8189,27 +8371,6 @@ impl PlayState {
         self.process_pending_lua_events().await;
         self.update_scroll_speed_tween(elapsed);
 
-        while self.currentCameraSection + 1 < self.cameraSections.len()
-            && self.songPosition >= self.cameraSections[self.currentCameraSection + 1].songTime
-        {
-            self.currentCameraSection += 1;
-            let section = &self.cameraSections[self.currentCameraSection];
-            let must_hit_section = if self.ClientPrefs.data.opponentplay {
-                !section.mustHitSection
-            } else {
-                section.mustHitSection
-            };
-            if let Some(abot) = self.abotSpeaker.as_mut() {
-                abot.section_hit(must_hit_section);
-            }
-            self.camera
-                .move_to_chart_section(section.gfSection, must_hit_section);
-            if self.camera.camZooming {
-                self.camera
-                    .section_zoom_kick(self.ClientPrefs.data.camZooms);
-            }
-        }
-
         for change in &self.bpmChanges {
             if change.songTime <= self.songPosition {
                 self.songBpm = change.bpm;
@@ -8242,6 +8403,43 @@ impl PlayState {
                     self.process_pending_lua_events().await;
                 }
             }
+        }
+
+        // Psych's `super.update()` runs `stepHit`/`beatHit` before it advances
+        // `curSection`, so `onSectionHit` and `onMoveCamera` arrive after the
+        // step and beat callbacks for the same frame.
+        while self.currentCameraSection + 1 < self.cameraSections.len()
+            && self.songPosition >= self.cameraSections[self.currentCameraSection + 1].songTime
+        {
+            self.currentCameraSection += 1;
+            let (gf_section, must_hit_section) = {
+                let section = &self.cameraSections[self.currentCameraSection];
+                (
+                    section.gfSection,
+                    if self.ClientPrefs.data.opponentplay {
+                        !section.mustHitSection
+                    } else {
+                        section.mustHitSection
+                    },
+                )
+            };
+            if let Some(abot) = self.abotSpeaker.as_mut() {
+                abot.section_hit(must_hit_section);
+            }
+            self.camera
+                .move_to_chart_section(gf_section, must_hit_section);
+            // Psych skips `moveCameraSection` (and its callback) while a
+            // script has locked the camera to a forced position.
+            if !self.camera.forcedPosition {
+                self.dispatch_on_move_camera();
+            }
+            if self.camera.camZooming {
+                self.camera
+                    .section_zoom_kick(self.ClientPrefs.data.camZooms);
+            }
+            self.update_script_globals(self.scriptLastStep);
+            self.dispatch_script_callback("onSectionHit", &[]);
+            self.process_pending_lua_events().await;
         }
 
         let current_beat = (self.songPosition / self.crochet.max(1.0)).floor() as i64;
@@ -8511,12 +8709,15 @@ impl PlayState {
                 note.process_opponent_sustain_ticks(self.songPosition);
             }
 
-            // Opponent notes are autoplayed by the engine, not judged as player score.
+            // Opponent notes are autoplayed by the engine, not judged as player
+            // score. A stopped `opponentNoteHitPre` leaves hitByOpponent false,
+            // so the hit is retried on the next frame like Psych.
             if !online_multiplayer
                 && !note.mustPress
-                && !note.wasGoodHit
+                && !note.ignoreNote
                 && !note.missed
-                && self.songPosition >= note.strumTime
+                && !note.hitByOpponent
+                && (note.wasGoodHit || self.songPosition >= note.strumTime)
             {
                 note.wasGoodHit = true;
                 opponentHits.push(index);
@@ -8549,22 +8750,41 @@ impl PlayState {
         }
 
         if !self.ClientPrefs.data.noHitFuncs {
+            // Psych spawns one sustain child per tick and runs every one of
+            // them through `goodNoteHit`, so `goodNoteHitPre` also sees each
+            // held tick. Our sustains are tick counters on the parent note, so
+            // a stopped tick has to drop its health contribution here.
             for index in sustainHits {
-                if let Some((direction, note_type)) = self
+                let Some((direction, note_type, hit_health)) = self
                     .notes
                     .get(index)
-                    .map(|note| (note.noteData.min(3), note.noteType.clone()))
-                {
-                    self.dispatch_script_callback(
-                        "goodNoteHit",
-                        &[
-                            ScriptValue::Integer(index as i64),
-                            ScriptValue::Integer(direction as i64),
-                            ScriptValue::String(note_type),
-                            ScriptValue::Boolean(true),
-                        ],
-                    );
+                    .map(|note| (note.noteData.min(3), note.noteType.clone(), note.hitHealth))
+                else {
+                    continue;
+                };
+                let response = self.dispatch_script_callback_with_options(
+                    "goodNoteHitPre",
+                    &[
+                        ScriptValue::Integer(index as i64),
+                        ScriptValue::Integer(direction as i64),
+                        ScriptValue::String(note_type.clone()),
+                        ScriptValue::Boolean(true),
+                    ],
+                    false,
+                );
+                if script_function_stop(&response) {
+                    sustainHealthGain -= hit_health;
+                    continue;
                 }
+                self.dispatch_script_callback(
+                    "goodNoteHit",
+                    &[
+                        ScriptValue::Integer(index as i64),
+                        ScriptValue::Integer(direction as i64),
+                        ScriptValue::String(note_type),
+                        ScriptValue::Boolean(true),
+                    ],
+                );
             }
         }
 
@@ -8608,6 +8828,22 @@ impl PlayState {
                     )
                 },
             );
+            let is_sustain = self.notes.get(index).is_some_and(|note| note.isSustainNote);
+            if !self.ClientPrefs.data.noHitFuncs {
+                let response = self.dispatch_script_callback_with_options(
+                    "opponentNoteHitPre",
+                    &[
+                        ScriptValue::Integer(index as i64),
+                        ScriptValue::Integer(lane as i64),
+                        ScriptValue::String(note_type.clone()),
+                        ScriptValue::Boolean(is_sustain),
+                    ],
+                    false,
+                );
+                if script_function_stop(&response) {
+                    continue;
+                }
+            }
             if sustain_length > 0.0 {
                 self.spawn_note_hold_cover(lane, autoplay_side, strum_time);
             }
@@ -8683,6 +8919,20 @@ impl PlayState {
             } else {
                 self.iconP2.bump(1.15);
                 self.iconP4.bump(1.15);
+            }
+            if let Some(note) = self.notes.get_mut(index) {
+                note.hitByOpponent = true;
+            }
+            if !self.ClientPrefs.data.noHitFuncs {
+                self.dispatch_script_callback(
+                    "opponentNoteHit",
+                    &[
+                        ScriptValue::Integer(index as i64),
+                        ScriptValue::Integer(lane as i64),
+                        ScriptValue::String(note_type),
+                        ScriptValue::Boolean(is_sustain),
+                    ],
+                );
             }
         }
 
@@ -9900,6 +10150,7 @@ impl PlayState {
         }
         self.songStarted = false;
         self.songLoaded = false;
+        self.startedCountdown = false;
         self.countdownActive = false;
         self.countdownDelayElapsed = 0.0;
         self.countdownElapsed = 0.0;
@@ -10046,29 +10297,77 @@ impl PlayState {
     }
 
     pub fn RecalculateRating(&mut self, miss: bool) {
-        self.ratingName = "?".to_string();
-        if self.totalPlayed != 0 {
-            self.ratingPercent = (self.totalNotesHit / self.totalPlayed as f32).clamp(0.0, 1.0);
-            self.ratingName =
-                rating_quotes::rating_name_for_quotes(&self.ratingQuotes, self.ratingPercent);
-        } else {
-            self.ratingPercent = 0.0;
-        }
-
-        self.fullComboFunction();
-        self.updateScoreText();
-        if !miss {
-            self.doScoreBop();
-        }
-
+        // Psych exposes the current score/misses/combo before asking scripts,
+        // and a Function_Stop skips only the rating recomputation.
+        let mut stopped = false;
         // Keep the callback live but prevent scripts that write score/misses
         // from recursively triggering onRecalculateRating forever.
         if !self.dispatchingRatingCallback {
             self.update_script_globals(self.scriptLastStep);
             self.dispatchingRatingCallback = true;
-            self.dispatch_script_callback("onRecalculateRating", &[]);
+            let response =
+                self.dispatch_script_callback_with_options("onRecalculateRating", &[], true);
             self.dispatchingRatingCallback = false;
+            stopped = script_function_stop(&response);
         }
+
+        if !stopped {
+            self.ratingName = "?".to_string();
+            if self.totalPlayed != 0 {
+                self.ratingPercent = (self.totalNotesHit / self.totalPlayed as f32).clamp(0.0, 1.0);
+                self.ratingName =
+                    rating_quotes::rating_name_for_quotes(&self.ratingQuotes, self.ratingPercent);
+            } else {
+                self.ratingPercent = 0.0;
+            }
+            self.fullComboFunction();
+        }
+
+        self.update_score(miss);
+    }
+
+    /// Psych's `updateScore`: `preUpdateScore` may cancel the HUD refresh,
+    /// then the score text bounces and `onUpdateScore` observes the result.
+    fn update_score(&mut self, miss: bool) {
+        for (name, value) in [
+            ("score", ScriptValue::Integer(self.songScore as i64)),
+            ("misses", ScriptValue::Integer(self.songMisses as i64)),
+            ("songMisses", ScriptValue::Integer(self.songMisses as i64)),
+            ("hits", ScriptValue::Integer(self.songHits as i64)),
+            ("songHits", ScriptValue::Integer(self.songHits as i64)),
+            ("combo", ScriptValue::Integer(self.combo as i64)),
+            ("rating", ScriptValue::Number(self.ratingPercent as f64)),
+            (
+                "ratingPercent",
+                ScriptValue::Number(self.ratingPercent as f64),
+            ),
+            ("ratingName", ScriptValue::String(self.ratingName.clone())),
+            ("ratingFC", ScriptValue::String(self.ratingFC.clone())),
+            ("totalPlayed", ScriptValue::Integer(self.totalPlayed as i64)),
+            (
+                "totalNotesHit",
+                ScriptValue::Number(self.totalNotesHit as f64),
+            ),
+        ] {
+            for error in self.scriptManager.set_global_on_all(name, &value) {
+                eprintln!("Lua global error: {error}");
+            }
+        }
+
+        let response = self.dispatch_script_callback_with_options(
+            "preUpdateScore",
+            &[ScriptValue::Boolean(miss)],
+            true,
+        );
+        if script_function_stop(&response) {
+            return;
+        }
+
+        self.updateScoreText();
+        if !miss && !self.cpuControlled {
+            self.doScoreBop();
+        }
+        self.dispatch_script_callback("onUpdateScore", &[ScriptValue::Boolean(miss)]);
     }
 
     pub fn doScoreBop(&mut self) {
@@ -11419,10 +11718,10 @@ mod tests {
         psych_health_after_hit, psych_health_after_miss, psych_health_after_opponent_drain,
         psych_health_icon_beat_rotation, psych_health_icon_frames, psych_note_strum_side,
         psych_scroll_speed, psych_step_at_position, ratingNameForPercent, rendered_notes_hud_text,
-        resolve_lua_tween_target, score_hud_text, set_bar_background_script_property,
-        set_bar_script_property, smooth_health_step, time_bar_shows_bar, time_bar_shows_song_name,
-        time_bar_shows_text, time_bar_text, translate_psych_shader_source, trim_receptor_effects,
-        visible_note_range,
+        resolve_lua_tween_target, score_hud_text, script_function_stop,
+        set_bar_background_script_property, set_bar_script_property, smooth_health_step,
+        time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text, time_bar_text,
+        translate_psych_shader_source, trim_receptor_effects, visible_note_range,
     };
     use crate::backend::BpmChange;
     use crate::backend::song::ChartNote;
@@ -11661,6 +11960,31 @@ mod tests {
         );
         assert_eq!(lua_font_asset_path("../outside.ttf"), None);
         assert_eq!(lua_font_asset_path("C:\\Windows\\font.ttf"), None);
+    }
+
+    #[test]
+    fn only_exact_function_stop_cancels_gameplay_callbacks() {
+        use crate::backend::script_runtime::ScriptValue;
+        use crate::backend::script_runtime::{
+            FUNCTION_STOP, FUNCTION_STOP_ALL, FUNCTION_STOP_HSCRIPT, FUNCTION_STOP_LUA,
+        };
+
+        assert!(script_function_stop(&ScriptValue::String(
+            FUNCTION_STOP.to_string()
+        )));
+        for other in [
+            FUNCTION_STOP_LUA,
+            FUNCTION_STOP_HSCRIPT,
+            FUNCTION_STOP_ALL,
+            "##PSYCHLUA_FUNCTIONCONTINUE",
+            "stop",
+        ] {
+            assert!(!script_function_stop(&ScriptValue::String(
+                other.to_string()
+            )));
+        }
+        assert!(!script_function_stop(&ScriptValue::Nil));
+        assert!(!script_function_stop(&ScriptValue::Boolean(true)));
     }
 
     #[test]

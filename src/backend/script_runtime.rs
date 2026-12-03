@@ -1237,6 +1237,47 @@ mod tests {
     }
 
     #[test]
+    fn ignore_stops_keeps_dispatching_but_reports_an_exact_function_stop() {
+        let directory = TestDirectory::new();
+        let stopping = directory.write("first.lua", "function onPause() return Function_Stop end");
+        let later = directory.write("second.lua", "function onPause() second_called = true end");
+
+        let mut manager = ScriptManager::default();
+        assert!(manager.load_script(stopping).unwrap());
+        assert!(manager.load_script(later).unwrap());
+
+        let report = manager.call_all("onPause", &[], true);
+
+        assert_eq!(report.scripts_called, 2);
+        assert!(!report.stopped_dispatch);
+        assert_eq!(
+            report.return_value,
+            ScriptValue::String(FUNCTION_STOP.to_string())
+        );
+        assert_eq!(
+            manager.scripts()[1].get_global("second_called").unwrap(),
+            ScriptValue::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn later_callbacks_can_override_an_exact_function_stop_like_psych() {
+        let directory = TestDirectory::new();
+        let stopping = directory.write("first.lua", "function onPause() return Function_Stop end");
+        let overriding = directory.write("second.lua", "function onPause() return true end");
+
+        let mut manager = ScriptManager::default();
+        assert!(manager.load_script(stopping).unwrap());
+        assert!(manager.load_script(overriding).unwrap());
+
+        let report = manager.call_all("onPause", &[], true);
+
+        assert_eq!(report.scripts_called, 2);
+        assert!(!report.stopped_dispatch);
+        assert_eq!(report.return_value, ScriptValue::Boolean(true));
+    }
+
+    #[test]
     fn load_directory_sets_initial_globals_before_on_create() {
         let directory = TestDirectory::new();
         let scripts = directory.0.join("scripts");

@@ -882,6 +882,10 @@ async fn main() {
         }
     }
 
+    // Gameplay key callbacks need a press/release edge even for touch input,
+    // which does not expose key-up events through the action map.
+    let mut previous_lane_held = [false; 4];
+
     loop {
         gamepad_input.update();
         play_state.set_lua_gamepad_input(gamepad_input);
@@ -1029,6 +1033,14 @@ async fn main() {
                     action_pressed(input_prefs, &gamepad_input, action);
                 mobile_input.lane_held[lane] |= action_down(input_prefs, &gamepad_input, action);
             }
+        }
+        let mut lane_released = [false; 4];
+        for lane in 0..4 {
+            // A press and release that land in the same frame must still emit
+            // both callbacks, like Psych's separate key-down/key-up events.
+            lane_released[lane] = (previous_lane_held[lane] || mobile_input.lane_pressed[lane])
+                && !mobile_input.lane_held[lane];
+            previous_lane_held[lane] = mobile_input.lane_held[lane];
         }
         if !text_input_focused {
             mobile_input.ui_up_pressed = action_pressed(input_prefs, &gamepad_input, "ui_up");
@@ -1691,6 +1703,7 @@ async fn main() {
 
             match action {
                 GameOverAction::ExitToFreeplay => {
+                    play_state.confirm_game_over(false);
                     game_over.take();
                     if online_game_active {
                         online_menu = None;
@@ -1721,6 +1734,7 @@ async fn main() {
                         .await;
                 }
                 GameOverAction::RetrySong => {
+                    play_state.confirm_game_over(true);
                     game_over.take();
                     if online_game_active {
                         // A one-sided retry cannot be synchronized, so leave
@@ -1927,6 +1941,7 @@ async fn main() {
                         freeplay.status =
                             "Could not restart after Options: chart path is unavailable".into();
                         play_state.paused = false;
+                        play_state.notify_game_resumed();
                         play_state.resumeSongAudio();
                         if let Some(video) = play_state.videoPlayer.as_mut() {
                             video.resume();
@@ -2396,6 +2411,7 @@ async fn main() {
             && play_state.songStarted
             && !play_state.inCutscene
             && mobile_input.pause_pressed
+            && play_state.allow_pause_from_script()
         {
             // Online pause is a local overlay: the shared chart and audio keep running.
             if !online_game_active {
@@ -2487,6 +2503,7 @@ async fn main() {
                         }
                     }
                     play_state.paused = false;
+                    play_state.notify_game_resumed();
                 }
                 PauseMenuAction::RestartSong => {
                     if let Some(chart_path) = play_state.chartPath.clone() {
@@ -2550,6 +2567,7 @@ async fn main() {
                             video.resume();
                         }
                         play_state.paused = false;
+                        play_state.notify_game_resumed();
                     }
                 }
                 PauseMenuAction::ChangeDifficulty {
@@ -2779,6 +2797,9 @@ async fn main() {
             for lane in 0..4 {
                 if mobile_input.lane_pressed[lane] {
                     play_state.hitNote(lane).await;
+                }
+                if lane_released[lane] {
+                    play_state.key_released(lane);
                 }
             }
         }
@@ -3234,6 +3255,7 @@ async fn main() {
                             state.boyfriend.world_position - state.boyfriend.json_position;
                         play_state.camera.focus_game_over(dead_group_position);
                         game_over = Some(state);
+                        play_state.begin_game_over();
                     }
                     Err(error) => {
                         play_state.health = 1.0;

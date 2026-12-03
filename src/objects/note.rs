@@ -44,6 +44,9 @@ pub struct Note {
     pub canBeHit: bool,
     pub tooLate: bool,
     pub wasGoodHit: bool,
+    /// Set once `opponentNoteHit` runs, so a `Function_Stop` from
+    /// `opponentNoteHitPre` can retry on later frames like Psych.
+    pub hitByOpponent: bool,
     pub missed: bool,
     pub holding: bool,
     pub sustainBroken: bool,
@@ -111,6 +114,7 @@ impl Note {
             canBeHit: false,
             tooLate: false,
             wasGoodHit: false,
+            hitByOpponent: false,
             missed: false,
             holding: false,
             sustainBroken: false,
