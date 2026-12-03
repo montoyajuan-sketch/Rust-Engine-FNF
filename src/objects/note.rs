@@ -58,6 +58,8 @@ pub struct Note {
     /// Psych's multiplicative alpha modifier, separate from live engine alpha.
     pub multAlpha: f32,
     pub scale: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
 }
 
 impl Note {
@@ -124,7 +126,22 @@ impl Note {
             alpha: 1.0,
             multAlpha: 1.0,
             scale: PSYCH_NOTE_SCALE,
+            scale_x: PSYCH_NOTE_SCALE,
+            scale_y: PSYCH_NOTE_SCALE,
         }
+    }
+
+    /// Psych loads notes with a 0.7 sprite scale and switches pixel stages to
+    /// daPixelZoom (6) through setGraphicSize(width * daPixelZoom).
+    pub fn apply_stage_scale(&mut self, is_pixel_stage: bool) {
+        let scale = if is_pixel_stage {
+            PIXEL_ZOOM
+        } else {
+            PSYCH_NOTE_SCALE
+        };
+        self.scale = scale;
+        self.scale_x = scale;
+        self.scale_y = scale;
     }
 
     /// Mirrors Psych Note.set_noteType() for built-in note types and the
@@ -418,6 +435,8 @@ impl Note {
                     self.sustainLength,
                     songSpeed,
                     stepCrochet,
+                    self.scale_x,
+                    self.scale_y,
                     downScroll,
                     alpha,
                     tint,
@@ -429,15 +448,17 @@ impl Note {
             if !self.wasGoodHit {
                 let frame_width = pixel.width() / 4.0;
                 let frame_height = pixel.height() / 5.0;
+                let draw_width = frame_width * self.scale_x;
+                let draw_height = frame_height * self.scale_y;
                 draw_pixel_grid_frame(
                     pixel,
                     lane + 4,
                     4,
                     5,
-                    self.x + (NOTE_SWAG_WIDTH - frame_width * PIXEL_ZOOM) * 0.5,
-                    self.y + (NOTE_SWAG_WIDTH - frame_height * PIXEL_ZOOM) * 0.5,
-                    frame_width * PIXEL_ZOOM,
-                    frame_height * PIXEL_ZOOM,
+                    self.x + (NOTE_SWAG_WIDTH - draw_width) * 0.5,
+                    self.y + (NOTE_SWAG_WIDTH - draw_height) * 0.5,
+                    draw_width,
+                    draw_height,
                     alpha,
                     false,
                     0.0,
@@ -460,6 +481,8 @@ impl Note {
                 self.sustainLength,
                 songSpeed,
                 stepCrochet,
+                self.scale_x,
+                self.scale_y,
                 downScroll,
                 alpha,
                 tint,
@@ -476,8 +499,8 @@ impl Note {
                 self.y,
                 NOTE_SWAG_WIDTH,
                 NOTE_SWAG_WIDTH,
-                PSYCH_NOTE_SCALE,
-                PSYCH_NOTE_SCALE,
+                self.scale_x,
+                self.scale_y,
                 alpha,
                 false,
                 0.0,
@@ -565,6 +588,7 @@ fn draw_atlas_sustain_frame(
     frame: &AtlasFrame,
     x: f32,
     y: f32,
+    scale_x: f32,
     scale_y: f32,
     alpha: f32,
     down_scroll: bool,
@@ -591,8 +615,7 @@ fn draw_atlas_sustain_frame(
         region.source_height,
     );
     let frame_width = frame.frame_width.max(frame.source.w);
-    let draw_x = x + (NOTE_SWAG_WIDTH - frame_width * PSYCH_NOTE_SCALE) * 0.5
-        - frame.frame_x * PSYCH_NOTE_SCALE;
+    let draw_x = x + (NOTE_SWAG_WIDTH - frame_width * scale_x) * 0.5 - frame.frame_x * scale_x;
 
     draw_texture_ex(
         texture,
@@ -601,7 +624,7 @@ fn draw_atlas_sustain_frame(
         Color::new(tint.r, tint.g, tint.b, tint.a * alpha),
         DrawTextureParams {
             dest_size: Some(vec2(
-                frame.source.w * PSYCH_NOTE_SCALE,
+                frame.source.w * scale_x,
                 region.source_height * scale_y,
             )),
             source: Some(source),
@@ -624,6 +647,8 @@ fn draw_sustain_atlas(
     sustain_length: f32,
     song_speed: f32,
     step_crochet: f32,
+    scale_x: f32,
+    scale_y: f32,
     down_scroll: bool,
     alpha: f32,
     tint: Color,
@@ -645,17 +670,14 @@ fn draw_sustain_atlas(
         return;
     }
 
-    let body_scale_y = (PSYCH_NOTE_SCALE * (step_ms / 100.0) * 1.05 * speed).max(0.001);
+    let body_scale_y = (PSYCH_NOTE_SCALE * (step_ms / 100.0) * 1.05 * speed).max(0.001)
+        * (scale_y / PSYCH_NOTE_SCALE).max(0.001);
     let center_y = strum_y + NOTE_SWAG_WIDTH * 0.5;
 
     for segment in 0..segment_count {
         let is_end = segment + 1 == segment_count;
         let frame = if is_end { end } else { piece };
-        let scale_y = if is_end {
-            PSYCH_NOTE_SCALE
-        } else {
-            body_scale_y
-        };
+        let scale_y = if is_end { scale_y } else { body_scale_y };
         let segment_time = strum_time + step_ms * segment as f32;
         let distance = (song_position - segment_time) * NOTE_SCROLL_MULTIPLIER * speed;
         let raw_y = if down_scroll {
@@ -679,6 +701,7 @@ fn draw_sustain_atlas(
             frame,
             x,
             sprite_y,
+            scale_x,
             scale_y,
             alpha * 0.6,
             down_scroll,
@@ -701,6 +724,8 @@ fn draw_pixel_sustain(
     sustain_length: f32,
     song_speed: f32,
     step_crochet: f32,
+    scale_x: f32,
+    scale_y: f32,
     down_scroll: bool,
     alpha: f32,
     tint: Color,
@@ -723,8 +748,9 @@ fn draw_pixel_sustain(
     let center_y = strum_y + NOTE_SWAG_WIDTH * 0.5;
     // Psych's pixel auto-adjust makes each hold body span one step distance.
     let body_height = (step_ms * NOTE_SCROLL_MULTIPLIER * speed).max(1.0);
-    let body_scale_y = body_height / frame_height;
-    let cap_scale_y = PIXEL_ZOOM;
+    let scale_factor_y = (scale_y / PIXEL_ZOOM).max(0.001);
+    let body_scale_y = (body_height / frame_height) * scale_factor_y;
+    let cap_scale_y = scale_y;
 
     for segment in 0..segment_count {
         let is_end = segment + 1 == segment_count;
@@ -764,7 +790,7 @@ fn draw_pixel_sustain(
             frame_width,
             region.source_height,
         );
-        let dest_width = frame_width * PIXEL_ZOOM;
+        let dest_width = frame_width * scale_x;
         let dest_height = region.source_height * scale_y;
         let dest_x = x + (NOTE_SWAG_WIDTH - dest_width) * 0.5;
         draw_texture_ex(
@@ -893,6 +919,10 @@ pub struct StrumNote {
     pub animation: StrumAnimation,
     pub animationElapsed: f32,
     pub animationDuration: f32,
+    /// Psych exposes the receptor's FlxSprite scale to Lua. Non-pixel stages
+    /// start at 0.7 and pixel stages at daPixelZoom (6).
+    pub scale_x: f32,
+    pub scale_y: f32,
 }
 
 impl StrumNote {
@@ -925,7 +955,21 @@ impl StrumNote {
             animation: StrumAnimation::Static,
             animationElapsed: 0.0,
             animationDuration: 0.0,
+            scale_x: PSYCH_NOTE_SCALE,
+            scale_y: PSYCH_NOTE_SCALE,
         }
+    }
+
+    /// Mirrors StrumNote.hx's setGraphicSize(width * daPixelZoom) for pixel
+    /// stages. Non-pixel receptors keep Note.swagWidth's 0.7 scale.
+    pub fn apply_stage_scale(&mut self, is_pixel_stage: bool) {
+        let scale = if is_pixel_stage {
+            PIXEL_ZOOM
+        } else {
+            PSYCH_NOTE_SCALE
+        };
+        self.scale_x = scale;
+        self.scale_y = scale;
     }
 
     pub fn apply_layout_preferences(
@@ -1042,15 +1086,17 @@ impl StrumNote {
 
             let frame_width = pixel.width() / 4.0;
             let frame_height = pixel.height() / 5.0;
+            let draw_width = frame_width * self.scale_x;
+            let draw_height = frame_height * self.scale_y;
             draw_pixel_grid_frame(
                 pixel,
                 frame_index,
                 4,
                 5,
-                self.x + (NOTE_SWAG_WIDTH - frame_width * PIXEL_ZOOM) * 0.5,
-                self.y + (NOTE_SWAG_WIDTH - frame_height * PIXEL_ZOOM) * 0.5,
-                frame_width * PIXEL_ZOOM,
-                frame_height * PIXEL_ZOOM,
+                self.x + (NOTE_SWAG_WIDTH - draw_width) * 0.5,
+                self.y + (NOTE_SWAG_WIDTH - draw_height) * 0.5,
+                draw_width,
+                draw_height,
                 self.alpha,
                 false,
                 self.angle,
@@ -1083,8 +1129,8 @@ impl StrumNote {
             self.y,
             NOTE_SWAG_WIDTH,
             NOTE_SWAG_WIDTH,
-            PSYCH_NOTE_SCALE,
-            PSYCH_NOTE_SCALE,
+            self.scale_x,
+            self.scale_y,
             self.alpha,
             false,
             self.angle,

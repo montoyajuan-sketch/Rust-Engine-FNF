@@ -1085,7 +1085,25 @@ fn script_note_group_entry(note: &Note) -> HashMap<String, ScriptValue> {
             ScriptValue::Number(note.multAlpha as f64),
         ),
         ("scale".to_string(), ScriptValue::Number(note.scale as f64)),
+        (
+            "scale.x".to_string(),
+            ScriptValue::Number(note.scale_x as f64),
+        ),
+        (
+            "scale.y".to_string(),
+            ScriptValue::Number(note.scale_y as f64),
+        ),
     ])
+}
+
+fn script_strum_side_group(strums: &[StrumNote], player: usize) -> LuaPropertyGroup {
+    let split = strums.len() / 2;
+    let side = if player == 1 {
+        strums.get(split..).unwrap_or_default()
+    } else {
+        strums.get(..split).unwrap_or_default()
+    };
+    side.iter().map(script_strum_group_entry).collect()
 }
 
 fn script_strum_group_entry(strum: &StrumNote) -> HashMap<String, ScriptValue> {
@@ -1122,6 +1140,14 @@ fn script_strum_group_entry(strum: &StrumNote) -> HashMap<String, ScriptValue> {
             "animationDuration".to_string(),
             ScriptValue::Number(strum.animationDuration as f64),
         ),
+        (
+            "scale.x".to_string(),
+            ScriptValue::Number(strum.scale_x as f64),
+        ),
+        (
+            "scale.y".to_string(),
+            ScriptValue::Number(strum.scale_y as f64),
+        ),
     ])
 }
 
@@ -1149,7 +1175,18 @@ fn set_note_script_property(
             true
         }),
         "scale" => script_number(value).is_some_and(|value| {
-            note.scale = value.max(0.01);
+            let value = value.max(0.01);
+            note.scale = value;
+            note.scale_x = value;
+            note.scale_y = value;
+            true
+        }),
+        "scale.x" => script_number(value).is_some_and(|value| {
+            note.scale_x = value.max(0.01);
+            true
+        }),
+        "scale.y" => script_number(value).is_some_and(|value| {
+            note.scale_y = value.max(0.01);
             true
         }),
         "strumTime" => script_number(value).is_some_and(|value| {
@@ -1237,6 +1274,20 @@ fn set_strum_script_property(
         }),
         "alpha" => script_number(value).is_some_and(|value| {
             strum.alpha = value.clamp(0.0, 1.0);
+            true
+        }),
+        "scale" => script_number(value).is_some_and(|value| {
+            let value = value.max(0.01);
+            strum.scale_x = value;
+            strum.scale_y = value;
+            true
+        }),
+        "scale.x" => script_number(value).is_some_and(|value| {
+            strum.scale_x = value.max(0.01);
+            true
+        }),
+        "scale.y" => script_number(value).is_some_and(|value| {
+            strum.scale_y = value.max(0.01);
             true
         }),
         "angle" => script_number(value).is_some_and(|value| {
@@ -4269,6 +4320,14 @@ impl PlayState {
                         ScriptValue::Number(note.multAlpha as f64),
                     ),
                     ("scale".to_string(), ScriptValue::Number(note.scale as f64)),
+                    (
+                        "scale.x".to_string(),
+                        ScriptValue::Number(note.scale_x as f64),
+                    ),
+                    (
+                        "scale.y".to_string(),
+                        ScriptValue::Number(note.scale_y as f64),
+                    ),
                 ])
             })
             .collect::<LuaPropertyGroup>();
@@ -4276,47 +4335,16 @@ impl PlayState {
         let strums = self
             .strumLineNotes
             .iter()
-            .map(|strum| {
-                let animation = match strum.animation {
-                    StrumAnimation::Static => "static",
-                    StrumAnimation::Pressed => "pressed",
-                    StrumAnimation::Confirm => "confirm",
-                };
-                HashMap::from([
-                    (
-                        "noteData".to_string(),
-                        ScriptValue::Integer(strum.noteData as i64),
-                    ),
-                    (
-                        "player".to_string(),
-                        ScriptValue::Integer(strum.player as i64),
-                    ),
-                    ("x".to_string(), ScriptValue::Number(strum.x as f64)),
-                    ("y".to_string(), ScriptValue::Number(strum.y as f64)),
-                    ("alpha".to_string(), ScriptValue::Number(strum.alpha as f64)),
-                    (
-                        "downScroll".to_string(),
-                        ScriptValue::Boolean(strum.downScroll),
-                    ),
-                    (
-                        "animation".to_string(),
-                        ScriptValue::String(animation.to_string()),
-                    ),
-                    (
-                        "animationElapsed".to_string(),
-                        ScriptValue::Number(strum.animationElapsed as f64),
-                    ),
-                    (
-                        "animationDuration".to_string(),
-                        ScriptValue::Number(strum.animationDuration as f64),
-                    ),
-                ])
-            })
+            .map(script_strum_group_entry)
             .collect::<LuaPropertyGroup>();
+        let player_strums = script_strum_side_group(&self.strumLineNotes, 1);
+        let opponent_strums = script_strum_side_group(&self.strumLineNotes, 0);
 
         HashMap::from([
             ("notes".to_string(), notes),
             ("strumLineNotes".to_string(), strums),
+            ("playerStrums".to_string(), player_strums),
+            ("opponentStrums".to_string(), opponent_strums),
         ])
     }
 
@@ -4387,10 +4415,20 @@ impl PlayState {
             .enumerate()
             .map(|(index, strum)| (index, script_strum_group_entry(strum)))
             .collect::<Vec<_>>();
+        let player_strum_entries = script_strum_side_group(&self.strumLineNotes, 1)
+            .into_iter()
+            .enumerate()
+            .collect::<Vec<_>>();
+        let opponent_strum_entries = script_strum_side_group(&self.strumLineNotes, 0)
+            .into_iter()
+            .enumerate()
+            .collect::<Vec<_>>();
 
         HashMap::from([
             ("notes".to_string(), note_entries),
             ("strumLineNotes".to_string(), strum_entries),
+            ("playerStrums".to_string(), player_strum_entries),
+            ("opponentStrums".to_string(), opponent_strum_entries),
         ])
     }
 
@@ -4416,6 +4454,17 @@ impl PlayState {
                 }
                 "strumLineNotes" => {
                     if let Some(strum) = self.strumLineNotes.get_mut(index) {
+                        set_strum_script_property(strum, property, &value, self.onlineMultiplayer);
+                    }
+                }
+                "playerStrums" | "opponentStrums" => {
+                    let split = self.strumLineNotes.len() / 2;
+                    let base = if group.eq_ignore_ascii_case("playerStrums") {
+                        split
+                    } else {
+                        0
+                    };
+                    if let Some(strum) = self.strumLineNotes.get_mut(base + index) {
                         set_strum_script_property(strum, property, &value, self.onlineMultiplayer);
                     }
                 }
@@ -7653,6 +7702,7 @@ impl PlayState {
                     self.ClientPrefs.data.opponentStrums,
                     self.ClientPrefs.data.opponentplay,
                 );
+                strum.apply_stage_scale(self.isPixelStage);
                 self.defaultStrumPositions[player][lane] = [strum.x, strum.y];
                 self.strumLineNotes.push(strum);
             }
@@ -12140,6 +12190,12 @@ impl PlayState {
             String::new()
         };
         self.isPixelStage = stage_ui == "pixel" || stage_ui.ends_with("-pixel");
+        for note in &mut self.notes {
+            note.apply_stage_scale(self.isPixelStage);
+        }
+        for strum in &mut self.strumLineNotes {
+            strum.apply_stage_scale(self.isPixelStage);
+        }
         // The HUD asset folder changed; drop cached judgement popups.
         self.popupTextures.clear();
 
@@ -12622,7 +12678,7 @@ fn formatTime(seconds: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        LUA_SPRITE_VERTEX_SHADER, active_note_start, argb_color, automatic_strum_side,
+        LUA_SPRITE_VERTEX_SHADER, ScriptValue, active_note_start, argb_color, automatic_strum_side,
         bf_icon_style_name, cpu_controlled_for_prefs, equipped_skin_character_name, formatMoney,
         health_bar_texture_for_style, is_hidden_opponent_effect, lua_audio_asset_name,
         lua_font_asset_path, ms_popup_color, note_time_prefix_len, online_is_local_note,
@@ -12633,7 +12689,7 @@ mod tests {
         psych_health_icon_beat_rotation, psych_health_icon_frames, psych_note_skin_postfix,
         psych_note_strum_side, psych_scroll_speed, psych_song_path, psych_splash_skin_postfix,
         psych_step_at_position, ratingNameForPercent, rendered_notes_hud_text,
-        resolve_lua_tween_target, score_hud_text, script_function_stop,
+        resolve_lua_tween_target, score_hud_text, script_function_stop, script_strum_side_group,
         set_bar_background_script_property, set_bar_script_property, smooth_health_step,
         time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text, time_bar_text,
         translate_psych_shader_source, translate_psych_shader_source_for, trim_receptor_effects,
@@ -12641,7 +12697,7 @@ mod tests {
     };
     use crate::backend::BpmChange;
     use crate::backend::song::ChartNote;
-    use crate::objects::note::Note;
+    use crate::objects::note::{Note, StrumNote};
     use macroquad::prelude::{Color, LIME, ORANGE, RED, WHITE, YELLOW};
 
     #[test]
@@ -12962,6 +13018,32 @@ mod tests {
         assert_eq!(parse_strum_tween_target("strumLineNotes[-1]"), None);
         assert_eq!(parse_strum_tween_target("notes[0]"), None);
         assert_eq!(parse_strum_tween_target("strumLineNotes[2].x"), None);
+    }
+
+    #[test]
+    fn psych_player_and_opponent_strum_aliases_use_fixed_sides() {
+        let strums = (0..2)
+            .flat_map(|player| {
+                (0..4).map(move |lane| StrumNote::new(lane, player, 1280.0, 720.0, false))
+            })
+            .collect::<Vec<_>>();
+        let players = script_strum_side_group(&strums, 1);
+        let opponents = script_strum_side_group(&strums, 0);
+
+        assert_eq!(players.len(), 4);
+        assert_eq!(opponents.len(), 4);
+        assert_eq!(
+            players[0].get("x"),
+            Some(&ScriptValue::Number(strums[4].x as f64))
+        );
+        assert_eq!(
+            opponents[3].get("y"),
+            Some(&ScriptValue::Number(strums[3].y as f64))
+        );
+        assert_eq!(
+            players[0].get("scale.x"),
+            Some(&ScriptValue::Number(strums[0].scale_x as f64))
+        );
     }
 
     #[test]

@@ -643,7 +643,11 @@ impl LuaPropertyBridge {
             let set_group = lua.create_function(
                 move |_lua, (group, index, property, value): (String, usize, String, Value)| {
                     let group = normalize_group_name(&group);
-                    if !matches!(group, "notes" | "strumLineNotes") || property.trim().is_empty() {
+                    if !matches!(
+                        group,
+                        "notes" | "strumLineNotes" | "playerStrums" | "opponentStrums"
+                    ) || property.trim().is_empty()
+                    {
                         return Ok(());
                     }
 
@@ -1221,6 +1225,10 @@ fn normalize_group_name(group: &str) -> &'static str {
         "notes"
     } else if group.eq_ignore_ascii_case("strumLineNotes") {
         "strumLineNotes"
+    } else if group.eq_ignore_ascii_case("playerStrums") {
+        "playerStrums"
+    } else if group.eq_ignore_ascii_case("opponentStrums") {
+        "opponentStrums"
     } else {
         "unsupported"
     }
@@ -1424,6 +1432,58 @@ mod tests {
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].path, "notes[0].ignoreNote");
         assert_eq!(writes[0].value, ScriptValue::Boolean(true));
+    }
+
+    #[test]
+    fn player_and_opponent_strums_alias_psych_groups() {
+        let directory = TestDirectory::new();
+        let script_path = directory.0.join("strum_groups.lua");
+        fs::write(
+            &script_path,
+            r#"
+                player_x = getPropertyFromGroup('playerStrums', 0, 'x')
+                opponent_scale = getPropertyFromGroup('opponentStrums', 1, 'scale.x')
+                setPropertyFromGroup('opponentStrums', 1, 'scale.x', 0.5)
+            "#,
+        )
+        .unwrap();
+
+        let bridge = LuaPropertyBridge::default();
+        bridge.update_groups(HashMap::from([
+            (
+                "playerStrums".to_string(),
+                vec![HashMap::from([(
+                    "x".to_string(),
+                    ScriptValue::Number(700.0),
+                )])],
+            ),
+            (
+                "opponentStrums".to_string(),
+                vec![
+                    HashMap::from([("x".to_string(), ScriptValue::Number(42.0))]),
+                    HashMap::from([
+                        ("x".to_string(), ScriptValue::Number(154.0)),
+                        ("scale.x".to_string(), ScriptValue::Number(0.7)),
+                    ]),
+                ],
+            ),
+        ]));
+        let mut manager = ScriptManager::new(ScriptRuntimeConfig::default());
+        bridge.register_api(&mut manager);
+        manager.load_script(&script_path).unwrap();
+
+        assert_eq!(
+            manager.scripts()[0].get_global("player_x").unwrap(),
+            ScriptValue::Integer(700)
+        );
+        assert_eq!(
+            manager.scripts()[0].get_global("opponent_scale").unwrap(),
+            ScriptValue::Number(0.7)
+        );
+        let writes = bridge.take_writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].path, "opponentStrums[1].scale.x");
+        assert_eq!(writes[0].value, ScriptValue::Number(0.5));
     }
 
     #[test]
