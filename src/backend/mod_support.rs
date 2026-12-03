@@ -411,6 +411,72 @@ impl ModManager {
         directories
     }
 
+    fn script_roots_for_mod(&self, song_mod: Option<&str>) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Some(song_mod) = song_mod.filter(|folder| !folder.trim().is_empty())
+            && let Some(owner) = self
+                .mods
+                .iter()
+                .find(|info| info.enabled && info.folder.eq_ignore_ascii_case(song_mod))
+            && !owner
+                .manifest
+                .as_ref()
+                .is_some_and(|manifest| manifest.runs_globally)
+        {
+            candidates.push(self.mods_dir.join(&owner.folder));
+        }
+        for info in self.mods.iter().filter(|info| info.enabled) {
+            candidates.push(self.mods_dir.join(&info.folder));
+        }
+        candidates.push(self.mods_dir.clone());
+
+        let mut roots = Vec::new();
+        let mut visited = HashSet::new();
+        for root in candidates {
+            if visited.insert(root.to_string_lossy().to_ascii_lowercase()) {
+                roots.push(root);
+            }
+        }
+        roots
+    }
+
+    /// Resolves a Lua script reference like Psych's `findScript`: `.lua` is
+    /// implied, the song pack has priority, then global packs and `mods/`.
+    /// Only paths inside the game folders are accepted.
+    pub fn resolve_lua_script_path_from_mod(
+        &self,
+        script_file: &str,
+        song_mod: Option<&str>,
+    ) -> Option<PathBuf> {
+        let trimmed = script_file.trim();
+        if trimmed.is_empty() || trimmed.len() > 1024 {
+            return None;
+        }
+        let normalized = trimmed.replace('\\', "/");
+        let with_extension = if normalized.to_ascii_lowercase().ends_with(".lua") {
+            normalized
+        } else {
+            format!("{normalized}.lua")
+        };
+        let relative = Path::new(&with_extension);
+        if relative.is_absolute() || !safe_relative_path(relative) {
+            return None;
+        }
+
+        let mut candidates = Vec::new();
+        for root in self.script_roots_for_mod(song_mod) {
+            candidates.push(root.join(relative));
+            if let Some(file_name) = relative.file_name() {
+                candidates.push(root.join("scripts").join(file_name));
+            }
+        }
+        candidates.push(self.base_asset_path(relative));
+        if let Some(file_name) = relative.file_name() {
+            candidates.push(self.base_asset_path(&Path::new("scripts").join(file_name)));
+        }
+        candidates.into_iter().find(|candidate| candidate.is_file())
+    }
+
     /// Returns candidate paths in enabled-pack order, followed by the shared
     /// mods/ root. The first enabled mod has priority, but later enabled mods
     /// provide fallback assets when earlier packs do not contain a file.
@@ -931,6 +997,17 @@ pub fn script_search_directories_for_mod(song_mod: Option<&str>) -> Vec<PathBuf>
         })
 }
 
+pub fn resolve_lua_script_path_from_mod(
+    script_file: &str,
+    song_mod: Option<&str>,
+) -> Option<PathBuf> {
+    manager()?.resolve_lua_script_path_from_mod(script_file, song_mod)
+}
+
+pub fn resolve_lua_script_path(script_file: &str) -> Option<PathBuf> {
+    resolve_lua_script_path_from_mod(script_file, None)
+}
+
 pub fn reload_manager() {
     let executable_dir = std::env::current_exe()
         .ok()
@@ -1228,6 +1305,44 @@ mod tests {
         assert_eq!(
             manager.script_search_directories_for_mod(Some("inactive")),
             vec![global_scripts, shared_scripts]
+        );
+    }
+
+    #[test]
+    fn lua_script_references_resolve_inside_pack_and_shared_folders() {
+        let root = TestDirectory::new();
+        write_pack(root.path(), "owner", r#"{"runsGlobally":false}"#);
+        fs::write(root.path().join("modsList.txt"), "owner|1\n").unwrap();
+
+        let pack_scripts = root.path().join("mods/owner/scripts");
+        let shared_scripts = root.path().join("mods/scripts");
+        fs::create_dir_all(&pack_scripts).unwrap();
+        fs::create_dir_all(&shared_scripts).unwrap();
+        let extra = pack_scripts.join("extra.lua");
+        let shared = shared_scripts.join("shared.lua");
+        fs::write(&extra, "return 1").unwrap();
+        fs::write(&shared, "return 1").unwrap();
+
+        let manager = ModManager::load_from(root.path());
+        assert_eq!(
+            manager.resolve_lua_script_path_from_mod("scripts/extra", Some("owner")),
+            Some(extra.clone())
+        );
+        assert_eq!(
+            manager.resolve_lua_script_path_from_mod("extra.lua", Some("owner")),
+            Some(extra)
+        );
+        assert_eq!(
+            manager.resolve_lua_script_path_from_mod("shared", None),
+            Some(shared)
+        );
+        assert_eq!(
+            manager.resolve_lua_script_path_from_mod("../extra", Some("owner")),
+            None
+        );
+        assert_eq!(
+            manager.resolve_lua_script_path_from_mod("missing", Some("owner")),
+            None
         );
     }
 

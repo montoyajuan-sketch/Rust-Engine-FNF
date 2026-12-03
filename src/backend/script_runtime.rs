@@ -8,11 +8,11 @@
 //! The Psych API bridge is added by later stages.
 
 use mlua::{Error as LuaError, HookTriggers, Lua, MultiValue, Value, VmState};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -91,8 +91,8 @@ impl std::fmt::Display for ScriptError {
 
 impl std::error::Error for ScriptError {}
 
-/// Primitive values that can safely cross the Rust/Lua boundary in this stage.
-/// Tables and userdata remain inside their owning Lua VM.
+/// Primitive values and plain tables that can safely cross the Rust/Lua
+/// boundary. Functions and userdata remain inside their owning Lua VM.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScriptValue {
     Nil,
@@ -100,17 +100,46 @@ pub enum ScriptValue {
     Integer(i64),
     Number(f64),
     String(String),
+    Table(Vec<(ScriptValue, ScriptValue)>),
     Other(String),
 }
 
+const SCRIPT_VALUE_MAX_DEPTH: usize = 16;
+const SCRIPT_VALUE_MAX_TABLE_ENTRIES: usize = 4096;
+
 impl ScriptValue {
     pub fn into_lua_value(&self, lua: &Lua) -> mlua::Result<Value> {
+        self.into_lua_value_with_depth(lua, 0)
+    }
+
+    fn into_lua_value_with_depth(&self, lua: &Lua, depth: usize) -> mlua::Result<Value> {
         match self {
             Self::Nil => Ok(Value::Nil),
             Self::Boolean(value) => Ok(Value::Boolean(*value)),
             Self::Integer(value) => Ok(Value::Integer(*value)),
             Self::Number(value) => Ok(Value::Number(*value)),
             Self::String(value) => Ok(Value::String(lua.create_string(value)?)),
+            Self::Table(pairs) => {
+                if depth >= SCRIPT_VALUE_MAX_DEPTH {
+                    return Err(LuaError::RuntimeError(
+                        "Lua table is nested too deeply".to_string(),
+                    ));
+                }
+                let table = lua.create_table()?;
+                for (key, value) in pairs.iter().take(SCRIPT_VALUE_MAX_TABLE_ENTRIES) {
+                    let Ok(key) = key.into_lua_value_with_depth(lua, depth + 1) else {
+                        continue;
+                    };
+                    if matches!(key, Value::Nil) {
+                        continue;
+                    }
+                    let Ok(value) = value.into_lua_value_with_depth(lua, depth + 1) else {
+                        continue;
+                    };
+                    table.set(key, value)?;
+                }
+                Ok(Value::Table(table))
+            }
             Self::Other(_) => Err(LuaError::RuntimeError(
                 "Unsupported Rust-to-Lua value in this runtime stage".to_string(),
             )),
@@ -118,12 +147,38 @@ impl ScriptValue {
     }
 
     pub fn from_lua_value(value: Value) -> Self {
+        Self::from_lua_value_with_depth(value, 0)
+    }
+
+    fn from_lua_value_with_depth(value: Value, depth: usize) -> Self {
         match value {
             Value::Nil => Self::Nil,
             Value::Boolean(value) => Self::Boolean(value),
             Value::Integer(value) => Self::Integer(value),
             Value::Number(value) => Self::Number(value),
             Value::String(value) => Self::String(value.to_string_lossy()),
+            Value::Table(table) => {
+                if depth >= SCRIPT_VALUE_MAX_DEPTH {
+                    return Self::Other("table".to_string());
+                }
+                let mut pairs = Vec::new();
+                for pair in table.pairs::<Value, Value>() {
+                    let Ok((key, value)) = pair else {
+                        continue;
+                    };
+                    if matches!(key, Value::Nil) {
+                        continue;
+                    }
+                    pairs.push((
+                        Self::from_lua_value_with_depth(key, depth + 1),
+                        Self::from_lua_value_with_depth(value, depth + 1),
+                    ));
+                    if pairs.len() >= SCRIPT_VALUE_MAX_TABLE_ENTRIES {
+                        break;
+                    }
+                }
+                Self::Table(pairs)
+            }
             other => Self::Other(other.type_name().to_string()),
         }
     }
@@ -164,6 +219,196 @@ impl Default for ScriptDispatchReport {
             errors: Vec::new(),
         }
     }
+}
+
+/// Shared handle table for every running Lua VM.
+///
+/// Psych lets one script query or call another synchronously. To keep that
+/// behavior without borrowing the whole `ScriptManager` from inside a Lua
+/// callback, the manager publishes cloned `Lua` handles (cheap and reference
+/// counted) into this registry. Values crossing scripts are serialized through
+/// [`ScriptValue`], which now includes plain tables.
+#[derive(Clone, Default)]
+pub struct ScriptRegistry {
+    inner: Arc<Mutex<ScriptRegistryInner>>,
+}
+
+#[derive(Default)]
+struct ScriptRegistryInner {
+    scripts: Vec<RegisteredScript>,
+    variables: HashMap<String, ScriptValue>,
+}
+
+#[derive(Clone)]
+struct RegisteredScript {
+    name: String,
+    lua: Lua,
+}
+
+impl ScriptRegistry {
+    fn add_script(&self, name: String, lua: Lua) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        inner.scripts.retain(|script| script.name != name);
+        inner.scripts.push(RegisteredScript { name, lua });
+    }
+
+    fn remove_script(&self, name: &str) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        inner.scripts.retain(|script| script.name != name);
+    }
+
+    fn clear_scripts(&self) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        inner.scripts.clear();
+    }
+
+    /// Script names in load order, matching Psych's `getRunningScripts()`.
+    pub fn script_names(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .map(|inner| {
+                inner
+                    .scripts
+                    .iter()
+                    .map(|script| script.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Resolves a script reference the way `findScript` does for the common
+    /// cases: `.lua` is implied and bare folders are matched as suffixes, so
+    /// `scripts/foo`, `foo` and an absolute loaded path all find the instance.
+    pub fn resolve(&self, input: &str) -> Option<String> {
+        let needle = normalize_script_reference(input)?;
+        let inner = self.inner.lock().ok()?;
+        if let Some(script) = inner
+            .scripts
+            .iter()
+            .find(|script| script.name.to_ascii_lowercase() == needle)
+        {
+            return Some(script.name.clone());
+        }
+        let suffix = format!("/{needle}");
+        inner
+            .scripts
+            .iter()
+            .find(|script| script.name.to_ascii_lowercase().ends_with(&suffix))
+            .map(|script| script.name.clone())
+    }
+
+    pub fn is_running(&self, input: &str) -> bool {
+        self.resolve(input).is_some()
+    }
+
+    pub fn set_variable(&self, name: &str, value: ScriptValue) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.variables.insert(name.to_string(), value);
+        }
+    }
+
+    pub fn variable(&self, name: &str) -> Option<ScriptValue> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.variables.get(name).cloned())
+    }
+
+    /// Sets a global on every running script except the exclusions. Returns the
+    /// number of VMs updated, matching `setOnScripts`/`setOnLuas`.
+    pub fn set_global_on_all(
+        &self,
+        name: &str,
+        value: &ScriptValue,
+        exclusions: &[String],
+    ) -> usize {
+        let scripts = self
+            .inner
+            .lock()
+            .map(|inner| inner.scripts.clone())
+            .unwrap_or_default();
+        let mut updated = 0;
+        for script in scripts {
+            if exclusions.iter().any(|excluded| excluded == &script.name) {
+                continue;
+            }
+            let Ok(value) = value.into_lua_value(&script.lua) else {
+                continue;
+            };
+            if script.lua.globals().set(name, value).is_ok() {
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    /// Calls a global function on another running script. A script may call
+    /// itself; in that case the caller's own Lua handle is reused.
+    pub fn call_script(
+        &self,
+        caller: &Lua,
+        current_name: Option<&str>,
+        input: &str,
+        function: &str,
+        args: &[ScriptValue],
+    ) -> Option<ScriptValue> {
+        let target_name = self.resolve(input)?;
+        let target_lua = {
+            let inner = self.inner.lock().ok()?;
+            inner
+                .scripts
+                .iter()
+                .find(|script| script.name == target_name)
+                .map(|script| script.lua.clone())?
+        };
+        let lua = if current_name == Some(target_name.as_str()) {
+            caller
+        } else {
+            &target_lua
+        };
+        call_registered_function(lua, function, args)
+    }
+}
+
+fn normalize_script_reference(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return None;
+    }
+    let mut reference = trimmed.replace('\\', "/");
+    while reference.starts_with("./") {
+        reference.drain(..2);
+    }
+    if !reference.to_ascii_lowercase().ends_with(".lua") {
+        reference.push_str(".lua");
+    }
+    Some(reference.to_ascii_lowercase())
+}
+
+fn call_registered_function(
+    lua: &Lua,
+    function: &str,
+    args: &[ScriptValue],
+) -> Option<ScriptValue> {
+    let function = function.trim();
+    if function.is_empty() {
+        return None;
+    }
+    let function: mlua::Function = lua.globals().get(function).ok()?;
+    let mut values = MultiValue::new();
+    for arg in args {
+        values.push_back(arg.into_lua_value(lua).ok()?);
+    }
+    function
+        .call::<Value>(values)
+        .ok()
+        .map(ScriptValue::from_lua_value)
 }
 
 #[derive(Debug)]
@@ -370,6 +615,12 @@ impl ScriptInstance {
         &self.script_name
     }
 
+    /// Cheap reference-counted clone of the VM handle, used by the shared
+    /// script registry for cross-script calls.
+    pub fn lua_handle(&self) -> Lua {
+        self.lua.clone()
+    }
+
     pub fn mod_folder(&self) -> Option<&str> {
         self.mod_folder.as_deref()
     }
@@ -458,6 +709,7 @@ pub struct ScriptManager {
     scripts: Vec<ScriptInstance>,
     loaded_paths: HashSet<String>,
     errors: Vec<ScriptError>,
+    registry: ScriptRegistry,
 }
 
 impl Default for ScriptManager {
@@ -474,7 +726,13 @@ impl ScriptManager {
             scripts: Vec::new(),
             loaded_paths: HashSet::new(),
             errors: Vec::new(),
+            registry: ScriptRegistry::default(),
         }
+    }
+
+    /// Shared registry of running VMs used by the script-management Lua API.
+    pub fn registry(&self) -> ScriptRegistry {
+        self.registry.clone()
     }
 
     /// Registers a Rust-backed API installer that runs before each script's
@@ -546,6 +804,12 @@ impl ScriptManager {
 
         self.scripts.push(instance);
         self.loaded_paths.insert(path_key);
+
+        {
+            let script = self.scripts.last().expect("script was just inserted");
+            self.registry
+                .add_script(script.script_name().to_string(), script.lua_handle());
+        }
 
         if let Err(error) = self
             .scripts
@@ -666,6 +930,35 @@ impl ScriptManager {
         report
     }
 
+    /// Calls onDestroy, unregisters the VM and forgets the path so the same
+    /// file can be loaded again later, mirroring `removeLuaScript`.
+    pub fn remove_script(&mut self, name: &str) -> bool {
+        let Some(index) = self
+            .scripts
+            .iter()
+            .position(|script| script.script_name() == name)
+        else {
+            return false;
+        };
+
+        if !self.scripts[index].is_closed() {
+            if let Err(error) = self.scripts[index].call("onDestroy", &[]) {
+                self.errors.push(error);
+            }
+            self.scripts[index].close();
+        }
+
+        let removed = self.scripts.remove(index);
+        let path_key = removed
+            .path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        self.loaded_paths.remove(&path_key);
+        self.registry.remove_script(name);
+        true
+    }
+
     pub fn set_global_on_all(&self, name: &str, value: &ScriptValue) -> Vec<ScriptError> {
         self.scripts
             .iter()
@@ -699,6 +992,7 @@ impl ScriptManager {
             }
         }
         self.scripts.clear();
+        self.registry.clear_scripts();
         self.loaded_paths.clear();
     }
 }

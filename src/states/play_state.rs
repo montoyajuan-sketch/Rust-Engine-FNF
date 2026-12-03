@@ -28,6 +28,7 @@ use crate::backend::lua_save::LuaSaveApi;
 use crate::backend::lua_scheduler::{
     LuaSchedulerApi, LuaSchedulerCommand, LuaTimer, LuaTween, LuaTweenProperty,
 };
+use crate::backend::lua_scripts::{LuaScriptApi, LuaScriptCommand};
 use crate::backend::lua_sprite::{LuaSprite, LuaSpriteApi, LuaSpriteCommand};
 use crate::backend::lua_substate::{LuaSubstateApi, LuaSubstateCommand};
 use crate::backend::lua_text::{LuaText, LuaTextApi, LuaTextCommand};
@@ -1465,6 +1466,9 @@ pub struct PlayState {
     luaTweens: Vec<LuaTween>,
     scriptEventApi: LuaEventApi,
     scriptGameplayApi: LuaGameplayApi,
+    scriptScriptApi: LuaScriptApi,
+    /// Pack that owns the current chart, used to resolve `addLuaScript`.
+    luaScriptOwner: String,
     scriptSubstateApi: LuaSubstateApi,
     luaCustomSubstate: Option<LuaCustomSubstate>,
     luaSongAction: Option<LuaSongAction>,
@@ -1917,6 +1921,8 @@ impl PlayState {
             luaTweens: Vec::new(),
             scriptEventApi: LuaEventApi::default(),
             scriptGameplayApi: LuaGameplayApi::default(),
+            scriptScriptApi: LuaScriptApi::default(),
+            luaScriptOwner: String::new(),
             scriptSubstateApi: LuaSubstateApi::default(),
             luaCustomSubstate: None,
             luaSongAction: None,
@@ -2016,6 +2022,10 @@ impl PlayState {
             hudFont,
             pixelFont,
         };
+
+        state.scriptScriptApi = LuaScriptApi::new(state.scriptManager.registry());
+        let script_api = state.scriptScriptApi.clone();
+        script_api.register_api(&mut state.scriptManager);
 
         let script_bridge = state.scriptBridge.clone();
         script_bridge.register_api(&mut state.scriptManager);
@@ -4564,7 +4574,47 @@ impl PlayState {
         self.luaEndSongCallbackStopped
     }
 
+    fn apply_lua_script_commands(&mut self) {
+        for command in self.scriptScriptApi.take_commands() {
+            match command {
+                LuaScriptCommand::Add {
+                    file,
+                    ignore_already_running,
+                } => {
+                    if ignore_already_running
+                        && let Some(name) = self.scriptScriptApi.registry().resolve(&file)
+                    {
+                        self.scriptManager.remove_script(&name);
+                    }
+                    let Some(path) = mod_support::resolve_lua_script_path_from_mod(
+                        &file,
+                        Some(self.luaScriptOwner.as_str()),
+                    ) else {
+                        eprintln!("addLuaScript: script doesn't exist: {file}");
+                        continue;
+                    };
+                    let globals = self.script_globals(self.scriptLastStep);
+                    match self.scriptManager.load_script_with_globals(&path, &globals) {
+                        Ok(true) => {
+                            eprintln!("Lua script loaded: {}", path.display());
+                            self.update_script_globals(self.scriptLastStep);
+                        }
+                        Ok(false) => {}
+                        Err(error) => eprintln!("Lua add error: {error}"),
+                    }
+                }
+                LuaScriptCommand::Remove { file } => {
+                    let Some(name) = self.scriptScriptApi.registry().resolve(&file) else {
+                        continue;
+                    };
+                    self.scriptManager.remove_script(&name);
+                }
+            }
+        }
+    }
+
     fn apply_lua_gameplay_commands(&mut self) {
+        self.apply_lua_script_commands();
         for command in self.scriptGameplayApi.take_commands() {
             match command {
                 LuaGameplayCommand::CharacterPlayAnim {
@@ -5442,6 +5492,7 @@ impl PlayState {
         self.luaTweens.clear();
         self.scriptEventApi.clear();
         self.scriptGameplayApi.clear();
+        self.scriptScriptApi.clear();
         self.clear_lua_tagged_sounds();
         self.scriptSubstateApi.clear();
         self.luaCustomSubstate = None;
@@ -5484,6 +5535,7 @@ impl PlayState {
         } else {
             self.onlineChartModFolder.trim().to_string()
         };
+        self.luaScriptOwner = chart_owner.clone();
         if let Some(stage_script) =
             mod_support::resolve_stage_script_path_from_mod(stage_name, Some(&chart_owner))
         {
