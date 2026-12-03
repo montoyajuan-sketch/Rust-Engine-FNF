@@ -755,6 +755,13 @@ fn set_character_script_property(
             character.set_current_frame_index(value.max(0.0) as usize);
             true
         }),
+        "animation.curAnim.name" => {
+            if let ScriptValue::String(name) = value {
+                character.play_animation_with_force(name, true)
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
