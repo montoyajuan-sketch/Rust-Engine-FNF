@@ -407,6 +407,35 @@ fn psych_step_at_position(
     psych_decimal_step_at_position(song_position, initial_bpm, bpm_changes).floor() as i64
 }
 
+/// Psych's Paths.formatToSongPath: lowercase and spaces/underscores to dashes.
+fn psych_song_path(name: &str) -> String {
+    name.trim().to_lowercase().replace([' ', '_'], "-")
+}
+
+fn psych_build_target() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "mac",
+        other => other,
+    }
+}
+
+/// Psych Note.getNoteSkinPostfix() and NoteSplash.getSplashSkinPostfix().
+fn psych_note_skin_postfix(skin: &str) -> String {
+    if skin.eq_ignore_ascii_case("Default") {
+        String::new()
+    } else {
+        format!("-{}", skin.trim().to_lowercase().replace(' ', "_"))
+    }
+}
+
+fn psych_splash_skin_postfix(skin: &str) -> String {
+    if skin.eq_ignore_ascii_case("Psych") {
+        String::new()
+    } else {
+        format!("-{}", skin.trim().to_lowercase().replace(' ', "-"))
+    }
+}
+
 const PSYCH_NOTE_HIT_HEALTH: f32 = 0.02;
 
 fn script_number(value: &ScriptValue) -> Option<f32> {
@@ -1401,6 +1430,8 @@ pub struct PlayState {
     pub chartingMode: bool,
     pub songSpeed: f32,
     pub chartSpeed: f32,
+    /// Chart `needsVoices` flag, exposed to Lua as Psych's `hasVocals`.
+    pub songHasVocals: bool,
     pub gfSpeed: u32,
     scrollSpeedTween: Option<ScrollSpeedTween>,
     pub songBpm: f32,
@@ -1897,6 +1928,7 @@ impl PlayState {
             chartingMode: false,
             songSpeed: 1.0,
             chartSpeed: 1.0,
+            songHasVocals: false,
             gfSpeed: 1,
             scrollSpeedTween: None,
             songBpm: 100.0,
@@ -2391,6 +2423,103 @@ impl PlayState {
                 ScriptValue::Number(CANVAS_HEIGHT as f64),
             ),
             (
+                "curBpm".to_string(),
+                ScriptValue::Number(self.songBpm as f64),
+            ),
+            (
+                "scrollSpeed".to_string(),
+                ScriptValue::Number(self.chartSpeed as f64),
+            ),
+            (
+                "songPath".to_string(),
+                ScriptValue::String(psych_song_path(&self.songName)),
+            ),
+            (
+                "loadedSongName".to_string(),
+                ScriptValue::String(self.songName.clone()),
+            ),
+            (
+                "loadedSongPath".to_string(),
+                ScriptValue::String(psych_song_path(&self.songName)),
+            ),
+            (
+                "chartPath".to_string(),
+                ScriptValue::String(
+                    self.chartPath
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                ),
+            ),
+            (
+                "hasVocals".to_string(),
+                ScriptValue::Boolean(self.songHasVocals),
+            ),
+            (
+                "practice".to_string(),
+                ScriptValue::Boolean(self.practiceMode),
+            ),
+            (
+                "middlescroll".to_string(),
+                ScriptValue::Boolean(self.ClientPrefs.data.middleScroll),
+            ),
+            (
+                "framerate".to_string(),
+                ScriptValue::Integer(self.ClientPrefs.data.framerate as i64),
+            ),
+            (
+                "ghostTapping".to_string(),
+                ScriptValue::Boolean(self.ClientPrefs.data.ghostTapping),
+            ),
+            (
+                "hideHud".to_string(),
+                ScriptValue::Boolean(self.ClientPrefs.data.hideHud),
+            ),
+            (
+                "timeBarType".to_string(),
+                ScriptValue::String(self.ClientPrefs.data.timeBarType.clone()),
+            ),
+            (
+                "scoreZoom".to_string(),
+                ScriptValue::Boolean(self.ClientPrefs.data.scoreZoom),
+            ),
+            (
+                "cameraZoomOnBeat".to_string(),
+                ScriptValue::Boolean(self.ClientPrefs.data.camZooms),
+            ),
+            (
+                "noResetButton".to_string(),
+                ScriptValue::Boolean(self.ClientPrefs.data.noReset),
+            ),
+            (
+                "guitarHeroSustains".to_string(),
+                ScriptValue::Boolean(self.ClientPrefs.data.guitarHeroSustains),
+            ),
+            (
+                "noteSkin".to_string(),
+                ScriptValue::String(self.ClientPrefs.data.noteSkin.clone()),
+            ),
+            (
+                "noteSkinPostfix".to_string(),
+                ScriptValue::String(psych_note_skin_postfix(&self.ClientPrefs.data.noteSkin)),
+            ),
+            (
+                "splashSkin".to_string(),
+                ScriptValue::String(self.ClientPrefs.data.splashSkin.clone()),
+            ),
+            (
+                "splashSkinPostfix".to_string(),
+                ScriptValue::String(psych_splash_skin_postfix(&self.ClientPrefs.data.splashSkin)),
+            ),
+            (
+                "splashAlpha".to_string(),
+                ScriptValue::Number(self.ClientPrefs.data.splashAlpha as f64),
+            ),
+            (
+                "buildTarget".to_string(),
+                ScriptValue::String(psych_build_target().to_string()),
+            ),
+            (
                 "flashingLights".to_string(),
                 ScriptValue::Boolean(self.ClientPrefs.data.flashing),
             ),
@@ -2439,6 +2568,19 @@ impl PlayState {
                     ScriptValue::Number(y as f64),
                 ));
             }
+        }
+
+        // Psych exposes the stage's default character group positions. They
+        // stay constant even when a script moves the live character.
+        for (name, point) in [
+            ("defaultBoyfriendX", self.camera.stageData.boyfriend.x),
+            ("defaultBoyfriendY", self.camera.stageData.boyfriend.y),
+            ("defaultOpponentX", self.camera.stageData.opponent.x),
+            ("defaultOpponentY", self.camera.stageData.opponent.y),
+            ("defaultGirlfriendX", self.camera.stageData.girlfriend.x),
+            ("defaultGirlfriendY", self.camera.stageData.girlfriend.y),
+        ] {
+            globals.push((name.to_string(), ScriptValue::Number(point as f64)));
         }
 
         globals
@@ -6595,6 +6737,7 @@ impl PlayState {
 
         self.songName = chart.song.clone();
         self.difficultyName = difficulty_name_from_chart_path(chart_path, &chart.song);
+        self.songHasVocals = chart.needsVoices;
         self.sawbladesMode = chart.sawbladesMode;
         self.pendulumMode = chart.pendulumMode;
         self.songLength = chart.songLength;
@@ -12072,13 +12215,13 @@ mod tests {
         parse_screen_shake_pair, parse_strum_tween_target, psych_botplay_note_ready,
         psych_decimal_step_at_position, psych_health_after_hit, psych_health_after_miss,
         psych_health_after_opponent_drain, psych_health_icon_beat_rotation,
-        psych_health_icon_frames, psych_note_strum_side, psych_scroll_speed,
-        psych_step_at_position, ratingNameForPercent, rendered_notes_hud_text,
-        resolve_lua_tween_target, score_hud_text, script_function_stop,
-        set_bar_background_script_property, set_bar_script_property, smooth_health_step,
-        time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text, time_bar_text,
-        translate_psych_shader_source, translate_psych_shader_source_for, trim_receptor_effects,
-        visible_note_range,
+        psych_health_icon_frames, psych_note_skin_postfix, psych_note_strum_side,
+        psych_scroll_speed, psych_song_path, psych_splash_skin_postfix, psych_step_at_position,
+        ratingNameForPercent, rendered_notes_hud_text, resolve_lua_tween_target, score_hud_text,
+        script_function_stop, set_bar_background_script_property, set_bar_script_property,
+        smooth_health_step, time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text,
+        time_bar_text, translate_psych_shader_source, translate_psych_shader_source_for,
+        trim_receptor_effects, visible_note_range,
     };
     use crate::backend::BpmChange;
     use crate::backend::song::ChartNote;
@@ -12829,6 +12972,18 @@ mod tests {
     #[test]
     fn script_step_returns_zero_before_the_song_starts() {
         assert_eq!(psych_step_at_position(-500.0, 120.0, &[]), 0);
+    }
+
+    #[test]
+    fn psych_song_paths_and_skin_postfixes_match_psych() {
+        assert_eq!(psych_song_path(" Dad Battle "), "dad-battle");
+        assert_eq!(psych_song_path("2Hot"), "2hot");
+        assert_eq!(psych_song_path("Winter_Horrorland"), "winter-horrorland");
+
+        assert_eq!(psych_note_skin_postfix("Default"), "");
+        assert_eq!(psych_note_skin_postfix("Custom Skin"), "-custom_skin");
+        assert_eq!(psych_splash_skin_postfix("Psych"), "");
+        assert_eq!(psych_splash_skin_postfix("Custom Splash"), "-custom-splash");
     }
 
     #[test]
