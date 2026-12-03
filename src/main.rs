@@ -3323,6 +3323,8 @@ async fn main() {
                 transition_gameplay(&mut play_state, &mut loading_screen, WipeDirection::Cover)
                     .await;
                 play_state.stopSongAudio();
+                // Psych resets the static death counter when the song ends.
+                play_state.deathCounter = 0;
                 results_screen = Some(ResultsScreen::load(result_data).await);
                 if let Some(results) = results_screen.as_ref() {
                     transition_results(

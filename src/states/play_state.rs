@@ -1451,6 +1451,8 @@ pub struct PlayState {
     pub countdownActive: bool,
     /// Psych exposes `inGameOver` to Lua while the Game Over substate is open.
     pub inGameOver: bool,
+    /// Psych PlayState.deathCounter: retries accumulate until the song ends.
+    pub deathCounter: i32,
     pub countdownDelayElapsed: f32,
     pub countdownElapsed: f32,
     countdownLastStep: i32,
@@ -1942,6 +1944,7 @@ impl PlayState {
             startedCountdown: false,
             countdownActive: false,
             inGameOver: false,
+            deathCounter: 0,
             countdownDelayElapsed: 0.0,
             countdownElapsed: 0.0,
             countdownLastStep: -1,
@@ -2312,6 +2315,10 @@ impl PlayState {
             (
                 "inGameOver".to_string(),
                 ScriptValue::Boolean(self.inGameOver),
+            ),
+            (
+                "deaths".to_string(),
+                ScriptValue::Integer(self.deathCounter as i64),
             ),
             (
                 "health".to_string(),
@@ -4909,6 +4916,12 @@ impl PlayState {
         self.luaGameOverCallbackHandled = true;
         let result = self.dispatch_script_callback_with_options("onGameOver", &[], true);
         self.luaGameOverCallbackStopped = script_function_stop(&result);
+        if !self.luaGameOverCallbackStopped {
+            // Psych increments deathCounter after onGameOver returns anything
+            // other than Function_Stop, before opening the Game Over substate.
+            self.deathCounter = self.deathCounter.saturating_add(1);
+            self.update_script_globals(-1);
+        }
         self.luaGameOverCallbackStopped
     }
 
