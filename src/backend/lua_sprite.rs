@@ -958,6 +958,13 @@ impl LuaSpriteApi {
                 "updateHitbox",
                 lua.create_function(|_lua, _tag: String| Ok(()))?,
             )?;
+            // Deprecated Psych alias: updateHitboxFromGroup(group, index).
+            // Modern scripts use updateHitbox(tag); keep the alias callable so
+            // older scripts do not fail with a nil function.
+            lua.globals().set(
+                "updateHitboxFromGroup",
+                lua.create_function(|_lua, (_group, _index): (String, usize)| Ok(()))?,
+            )?;
 
             Ok(())
         });
@@ -2007,6 +2014,8 @@ mod tests {
                 character_order = getObjectOrder('character')
                 missing_order = getObjectOrder('missing')
                 grouped_order = getObjectOrder('sky', 'strumLineNotes')
+                updateHitboxFromGroup('strumLineNotes', 0)
+                updateHitbox('sky')
                 addLuaSprite('missing')
                 missing_add_order = getObjectOrder('missing')
                 makeLuaSprite('notAdded', 'background', 0, 0)
