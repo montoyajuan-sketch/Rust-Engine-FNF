@@ -9,8 +9,8 @@ const GAMEPAD_BUTTONS: &[(&str, u32)] = &[
     ("DPAD_RIGHT", 1 << 3),
     ("START", 1 << 4),
     ("BACK", 1 << 5),
-    ("LEFT_STICK", 1 << 6),
-    ("RIGHT_STICK", 1 << 7),
+    ("LEFT_STICK_CLICK", 1 << 6),
+    ("RIGHT_STICK_CLICK", 1 << 7),
     ("LEFT_SHOULDER", 1 << 8),
     ("RIGHT_SHOULDER", 1 << 9),
     ("A", 1 << 10),
@@ -23,6 +23,10 @@ const GAMEPAD_BUTTONS: &[(&str, u32)] = &[
     ("LEFT_STICK_DIGITAL_DOWN", 1 << 17),
     ("LEFT_STICK_DIGITAL_LEFT", 1 << 18),
     ("LEFT_STICK_DIGITAL_RIGHT", 1 << 19),
+    ("RIGHT_STICK_DIGITAL_UP", 1 << 20),
+    ("RIGHT_STICK_DIGITAL_DOWN", 1 << 21),
+    ("RIGHT_STICK_DIGITAL_LEFT", 1 << 22),
+    ("RIGHT_STICK_DIGITAL_RIGHT", 1 << 23),
 ];
 
 const XINPUT_DPAD_UP: u16 = 0x0001;
@@ -201,9 +205,22 @@ impl GamepadInput {
 }
 
 fn button_mask(name: &str) -> Option<u32> {
+    // Psych exposes FlxGamepadInputID, where the stick clicks are named
+    // *_CLICK and both trigger variants exist. Keep the older aliases working
+    // for existing scripts and saved key binds.
+    let canonical = [
+        ("LEFT_STICK", "LEFT_STICK_CLICK"),
+        ("RIGHT_STICK", "RIGHT_STICK_CLICK"),
+        ("LEFT_TRIGGER_BUTTON", "LEFT_TRIGGER"),
+        ("RIGHT_TRIGGER_BUTTON", "RIGHT_TRIGGER"),
+    ]
+    .iter()
+    .find(|(alias, _)| name.eq_ignore_ascii_case(alias))
+    .map(|(_, canonical)| *canonical)
+    .unwrap_or(name);
     GAMEPAD_BUTTONS
         .iter()
-        .find(|(button, _)| button.eq_ignore_ascii_case(name))
+        .find(|(button, _)| button.eq_ignore_ascii_case(canonical))
         .map(|(_, mask)| *mask)
 }
 
@@ -265,6 +282,18 @@ fn poll_xinput() -> (u32, bool, Option<u32>, [f32; 4]) {
     }
     if gamepad.thumb_lx > 16000 {
         bits |= 1 << 19;
+    }
+    if gamepad.thumb_ry > 16000 {
+        bits |= 1 << 20;
+    }
+    if gamepad.thumb_ry < -16000 {
+        bits |= 1 << 21;
+    }
+    if gamepad.thumb_rx < -16000 {
+        bits |= 1 << 22;
+    }
+    if gamepad.thumb_rx > 16000 {
+        bits |= 1 << 23;
     }
     let axes = [
         (gamepad.thumb_lx as f32 / 32767.0).clamp(-1.0, 1.0),
@@ -712,6 +741,32 @@ mod tests {
         assert!((input.analog_x(1, false) - 0.75).abs() < 0.0001);
         assert_eq!(input.analog_y(1, false), -1.0);
         assert_eq!(input.analog_x(0, true), 0.0);
+    }
+
+    #[test]
+    fn gamepad_button_names_match_flixel_and_accept_legacy_aliases() {
+        for name in [
+            "LEFT_STICK_CLICK",
+            "RIGHT_STICK_CLICK",
+            "LEFT_TRIGGER",
+            "RIGHT_TRIGGER",
+            "LEFT_TRIGGER_BUTTON",
+            "RIGHT_TRIGGER_BUTTON",
+            "LEFT_STICK_DIGITAL_UP",
+            "RIGHT_STICK_DIGITAL_RIGHT",
+        ] {
+            assert!(button_mask(name).is_some(), "missing gamepad button {name}");
+        }
+        assert_eq!(button_mask("LEFT_STICK"), button_mask("LEFT_STICK_CLICK"));
+        assert_eq!(button_mask("RIGHT_STICK"), button_mask("RIGHT_STICK_CLICK"));
+        assert_eq!(
+            button_mask("LEFT_TRIGGER"),
+            button_mask("LEFT_TRIGGER_BUTTON")
+        );
+        assert_ne!(
+            button_mask("LEFT_STICK_DIGITAL_UP"),
+            button_mask("RIGHT_STICK_DIGITAL_UP")
+        );
     }
 
     #[test]
