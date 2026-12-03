@@ -15,6 +15,7 @@ use macroquad::audio::{
 use macroquad::audio::{
     SoundPlayback, pause_sound, play_sound_with_handle, play_sounds_synced, resume_sound,
 };
+use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation};
 use macroquad::prelude::*;
 
 use crate::backend::lua_events::LuaEventApi;
@@ -237,6 +238,27 @@ fn is_shader_input_uniform(trimmed: &str) -> bool {
     [" bitmap", " iChannel0", " Texture", " openfl_Alphav"]
         .iter()
         .any(|name| declaration.ends_with(name))
+}
+
+/// Keeps the regular source-alpha blend used by unshaded draws.
+///
+/// Miniquad disables color blending by default for custom pipelines. Without
+/// this, a camera filter writes its transparent pixels as opaque black over
+/// the layers below (camHUD covering camGame), and sprite shaders get black
+/// boxes around transparent sprites.
+fn shader_material_params(uniforms: Vec<UniformDesc>, textures: Vec<String>) -> MaterialParams {
+    MaterialParams {
+        pipeline_params: PipelineParams {
+            color_blend: Some(BlendState::new(
+                Equation::Add,
+                BlendFactor::Value(BlendValue::SourceAlpha),
+                BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+            )),
+            ..Default::default()
+        },
+        uniforms,
+        textures,
+    }
 }
 
 fn translate_psych_shader_source(source: &str) -> String {
@@ -10095,13 +10117,13 @@ impl PlayState {
                 vertex: LUA_POSTPROCESS_VERTEX_SHADER,
                 fragment,
             },
-            MaterialParams {
-                uniforms: vec![
+            shader_material_params(
+                vec![
                     UniformDesc::new("iTime", UniformType::Float1),
                     UniformDesc::new("iResolution", UniformType::Float2),
                 ],
-                ..Default::default()
-            },
+                Vec::new(),
+            ),
         );
         match material {
             Ok(material) => {
@@ -10152,11 +10174,7 @@ impl PlayState {
                 vertex: LUA_SPRITE_VERTEX_SHADER,
                 fragment,
             },
-            MaterialParams {
-                uniforms,
-                textures,
-                ..Default::default()
-            },
+            shader_material_params(uniforms, textures),
         );
         match material {
             Ok(material) => {
@@ -10542,13 +10560,10 @@ impl PlayState {
 
         self.begin_game_camera();
         if self.videoCamera == "game" && self.videoOrder == 0 {
-            if let Some(video) = self.videoPlayer.as_ref() {
-                // Psych's VideoSprite has scrollFactor (0, 0): keep the video
-                // screen-fixed even while the world camera follows characters.
-                self.end_game_camera();
-                video.draw();
-                self.begin_game_camera();
-            }
+            // Draw into camGame's target, not the screen: the world pass is
+            // composited later and would otherwise cover the video with black.
+            self.draw_video_game_layer();
+            self.begin_game_camera();
         }
         if self.stageVisible {
             if let Some(stage) = self.stageWorld.as_ref() {
@@ -10577,11 +10592,8 @@ impl PlayState {
         }
         self.draw_lua_world_sprites(true);
         if self.videoCamera == "game" && self.videoOrder > 0 {
-            if let Some(video) = self.videoPlayer.as_ref() {
-                self.end_game_camera();
-                video.draw();
-                self.begin_game_camera();
-            }
+            self.draw_video_game_layer();
+            self.begin_game_camera();
         }
         self.end_game_camera();
         if let Some(effect) = self.camera.gameOverlay {
@@ -10594,6 +10606,23 @@ impl PlayState {
             draw_rectangle(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT, color);
             set_canvas_camera();
         }
+    }
+
+    fn draw_video_game_layer(&self) {
+        if self.videoCamera != "game" {
+            return;
+        }
+        let Some(video) = self.videoPlayer.as_ref() else {
+            return;
+        };
+        // VideoSprite keeps scrollFactor (0, 0), so draw it in screen space
+        // while targeting camGame instead of the default framebuffer.
+        let mut video_camera =
+            Camera2D::from_display_rect(Rect::new(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT));
+        video_camera.zoom.y = -video_camera.zoom.y.abs();
+        video_camera.render_target = Some(self.gameRenderTarget.clone());
+        set_camera(&video_camera);
+        video.draw();
     }
 
     pub fn draw_video_hud_layer(&self) {
@@ -12765,14 +12794,15 @@ mod tests {
         psych_note_strum_side, psych_scroll_speed, psych_song_path, psych_splash_skin_postfix,
         psych_step_at_position, ratingNameForPercent, rendered_notes_hud_text,
         resolve_lua_tween_target, score_hud_text, script_function_stop, script_strum_side_group,
-        set_bar_background_script_property, set_bar_script_property, smooth_health_step,
-        time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text, time_bar_text,
-        translate_psych_shader_source, translate_psych_shader_source_for, trim_receptor_effects,
-        visible_note_range,
+        set_bar_background_script_property, set_bar_script_property, shader_material_params,
+        smooth_health_step, time_bar_shows_bar, time_bar_shows_song_name, time_bar_shows_text,
+        time_bar_text, translate_psych_shader_source, translate_psych_shader_source_for,
+        trim_receptor_effects, visible_note_range,
     };
     use crate::backend::BpmChange;
     use crate::backend::song::ChartNote;
     use crate::objects::note::{Note, StrumNote};
+    use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation};
     use macroquad::prelude::{Color, LIME, ORANGE, RED, WHITE, YELLOW};
 
     #[test]
@@ -13670,5 +13700,19 @@ mod tests {
         assert!((color.g - 0x34 as f32 / 255.0).abs() < 0.0001);
         assert!((color.b - 0x56 as f32 / 255.0).abs() < 0.0001);
         assert!((color.a - 0x80 as f32 / 255.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn shader_materials_keep_source_alpha_blending() {
+        let params = shader_material_params(Vec::new(), Vec::new());
+        assert_eq!(
+            params.pipeline_params.color_blend,
+            Some(BlendState::new(
+                Equation::Add,
+                BlendFactor::Value(BlendValue::SourceAlpha),
+                BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+            ))
+        );
+        assert_eq!(params.pipeline_params.alpha_blend, None);
     }
 }
