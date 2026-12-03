@@ -3264,6 +3264,10 @@ impl PlayState {
                     duration,
                     ease,
                     start_delay,
+                    on_start,
+                    on_update,
+                    on_complete,
+                    emit_completed,
                 } => {
                     self.luaTweens.retain(|tween| tween.tag != tag);
                     if self.luaTweens.len() >= 256 || values.len() > 16 {
@@ -3290,6 +3294,10 @@ impl PlayState {
                             duration,
                             ease,
                             start_delay,
+                            on_start,
+                            on_update,
+                            on_complete,
+                            emit_completed,
                         ));
                     }
                 }
@@ -3305,18 +3313,55 @@ impl PlayState {
         self.luaTimers.retain(|timer| !timer.finished());
 
         let mut tween_updates = Vec::new();
+        let mut tween_option_starts = Vec::new();
+        let mut tween_option_updates = Vec::new();
+        let mut tween_option_completes = Vec::new();
         let mut tween_callbacks = Vec::new();
+        let mut finished_tweens = Vec::new();
         for tween in &mut self.luaTweens {
-            let (values, finished) = tween.advance(elapsed);
+            let (values, started, finished) = tween.advance(elapsed);
+            let advanced = !values.is_empty();
             for (property, value) in values {
                 tween_updates.push((tween.target.clone(), property, value));
             }
+            // startTween's option callbacks receive Psych's internal
+            // `tween_<formatted tag>` name, unlike onTweenCompleted.
+            let option_tag = format!(
+                "tween_{}",
+                tween.tag.trim().replace(' ', "_").replace('.', "")
+            );
+            if started && let Some(callback) = &tween.on_start {
+                tween_option_starts.push((
+                    callback.clone(),
+                    option_tag.clone(),
+                    tween.target.clone(),
+                ));
+            }
+            if (started || advanced)
+                && let Some(callback) = &tween.on_update
+            {
+                tween_option_updates.push((
+                    callback.clone(),
+                    option_tag.clone(),
+                    tween.target.clone(),
+                ));
+            }
             if finished {
-                tween_callbacks.push((tween.tag.clone(), tween.target.clone()));
+                finished_tweens.push(tween.tag.clone());
+                if tween.emit_completed {
+                    tween_callbacks.push((tween.tag.clone(), tween.target.clone()));
+                }
+                if let Some(callback) = &tween.on_complete {
+                    tween_option_completes.push((
+                        callback.clone(),
+                        option_tag,
+                        tween.target.clone(),
+                    ));
+                }
             }
         }
         self.luaTweens
-            .retain(|tween| !tween_callbacks.iter().any(|(tag, _)| tag == &tween.tag));
+            .retain(|tween| !finished_tweens.iter().any(|tag| tag == &tween.tag));
 
         for (target, property, value) in tween_updates {
             self.set_lua_target_property(&target, &property, value);
@@ -3331,9 +3376,27 @@ impl PlayState {
                 ],
             );
         }
+        for (callback, tag, target) in tween_option_starts {
+            self.dispatch_script_callback(
+                &callback,
+                &[ScriptValue::String(tag), ScriptValue::String(target)],
+            );
+        }
+        for (callback, tag, target) in tween_option_updates {
+            self.dispatch_script_callback(
+                &callback,
+                &[ScriptValue::String(tag), ScriptValue::String(target)],
+            );
+        }
         for (tag, target) in tween_callbacks {
             self.dispatch_script_callback(
                 "onTweenCompleted",
+                &[ScriptValue::String(tag), ScriptValue::String(target)],
+            );
+        }
+        for (callback, tag, target) in tween_option_completes {
+            self.dispatch_script_callback(
+                &callback,
                 &[ScriptValue::String(tag), ScriptValue::String(target)],
             );
         }

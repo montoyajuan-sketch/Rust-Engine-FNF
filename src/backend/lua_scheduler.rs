@@ -17,6 +17,12 @@ pub enum LuaSchedulerCommand {
         duration: f32,
         ease: String,
         start_delay: f32,
+        on_start: Option<String>,
+        on_update: Option<String>,
+        on_complete: Option<String>,
+        /// Psych's old doTween*/noteTween* helpers dispatch
+        /// onTweenCompleted; startTween only runs its option callbacks.
+        emit_completed: bool,
     },
     CancelTween(String),
 }
@@ -112,6 +118,10 @@ impl LuaSchedulerApi {
                             duration,
                             ease,
                             start_delay: 0.0,
+                            on_start: None,
+                            on_update: None,
+                            on_complete: None,
+                            emit_completed: true,
                         },
                     );
                     Ok(Some(tag))
@@ -145,7 +155,7 @@ impl LuaSchedulerApi {
                         return Ok(None);
                     }
                     let duration = number_arg(&args, 3).unwrap_or(0.0).clamp(0.0, 3600.0);
-                    let (ease, start_delay) = parse_options(args.get(4));
+                    let options = parse_options(args.get(4));
                     push(
                         &commands,
                         LuaSchedulerCommand::StartTween {
@@ -153,8 +163,12 @@ impl LuaSchedulerApi {
                             target: sanitize_target(&target),
                             values,
                             duration,
-                            ease,
-                            start_delay,
+                            ease: options.ease,
+                            start_delay: options.start_delay,
+                            on_start: options.on_start,
+                            on_update: options.on_update,
+                            on_complete: options.on_complete,
+                            emit_completed: false,
                         },
                     );
                     Ok(Some(tag))
@@ -198,6 +212,10 @@ fn tween_single_axis(
                 duration,
                 ease,
                 start_delay: 0.0,
+                on_start: None,
+                on_update: None,
+                on_complete: None,
+                emit_completed: true,
             },
         );
         Ok(Some(tag))
@@ -231,6 +249,10 @@ fn tween_strum(
                 duration,
                 ease,
                 start_delay: 0.0,
+                on_start: None,
+                on_update: None,
+                on_complete: None,
+                emit_completed: true,
             },
         );
         Ok(Some(tag))
@@ -254,19 +276,41 @@ fn parse_tween_color(value: &str) -> Option<(f32, f32, f32)> {
     ))
 }
 
-fn parse_options(value: Option<&Value>) -> (String, f32) {
+#[derive(Default)]
+struct TweenOptions {
+    ease: String,
+    start_delay: f32,
+    on_start: Option<String>,
+    on_update: Option<String>,
+    on_complete: Option<String>,
+}
+
+fn parse_options(value: Option<&Value>) -> TweenOptions {
     let Some(Value::Table(table)) = value else {
-        return ("linear".into(), 0.0);
+        return TweenOptions {
+            ease: "linear".into(),
+            ..TweenOptions::default()
+        };
     };
-    (
+    let callback = |name: &str| {
         table
+            .get::<String>(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    TweenOptions {
+        ease: table
             .get::<String>("ease")
             .unwrap_or_else(|_| "linear".into()),
-        table
+        start_delay: table
             .get::<f32>("startDelay")
             .unwrap_or(0.0)
             .clamp(0.0, 3600.0),
-    )
+        on_start: callback("onStart"),
+        on_update: callback("onUpdate"),
+        on_complete: callback("onComplete"),
+    }
 }
 fn table_numeric_values(table: &Table) -> Vec<(String, f32)> {
     table
@@ -369,8 +413,14 @@ pub struct LuaTween {
     elapsed: f32,
     start_delay: f32,
     ease: String,
+    pub on_start: Option<String>,
+    pub on_update: Option<String>,
+    pub on_complete: Option<String>,
+    pub emit_completed: bool,
+    started: bool,
 }
 impl LuaTween {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tag: String,
         target: String,
@@ -378,6 +428,10 @@ impl LuaTween {
         duration: f32,
         ease: String,
         start_delay: f32,
+        on_start: Option<String>,
+        on_update: Option<String>,
+        on_complete: Option<String>,
+        emit_completed: bool,
     ) -> Self {
         Self {
             tag,
@@ -387,18 +441,26 @@ impl LuaTween {
             elapsed: 0.0,
             start_delay: start_delay.max(0.0),
             ease,
+            on_start,
+            on_update,
+            on_complete,
+            emit_completed,
+            started: false,
         }
     }
-    pub fn advance(&mut self, elapsed: f32) -> (Vec<(String, f32)>, bool) {
+    /// Returns (property values, started this frame, finished).
+    pub fn advance(&mut self, elapsed: f32) -> (Vec<(String, f32)>, bool, bool) {
         let mut delta = elapsed.max(0.0);
         if self.start_delay > 0.0 {
             let used = delta.min(self.start_delay);
             self.start_delay -= used;
             delta -= used;
             if self.start_delay > 0.0 {
-                return (Vec::new(), false);
+                return (Vec::new(), false, false);
             }
         }
+        let started = !self.started;
+        self.started = true;
         self.elapsed += delta;
         let progress = if self.duration <= f32::EPSILON {
             1.0
@@ -411,6 +473,7 @@ impl LuaTween {
                 .iter()
                 .map(|p| (p.property.clone(), p.start + (p.end - p.start) * eased))
                 .collect(),
+            started,
             progress >= 1.0,
         )
     }
@@ -540,15 +603,45 @@ mod tests {
             1.0,
             "quadIn".into(),
             0.5,
+            None,
+            None,
+            None,
+            true,
         );
         assert!(t.advance(0.25).0.is_empty());
-        let (v, done) = t.advance(0.5);
+        let (v, started, done) = t.advance(0.5);
+        assert!(started);
         assert!(!done);
         assert!((v[0].1 - 6.25).abs() < 0.001);
-        let (v, done) = t.advance(0.75);
+        let (v, started, done) = t.advance(0.75);
+        assert!(!started);
         assert!(done);
         assert!((v[0].1 - 100.0).abs() < 0.001);
     }
+    #[test]
+    fn tween_options_parse_psych_callbacks() {
+        let lua = Lua::new();
+        let table = lua.create_table().unwrap();
+        table.set("ease", "sineOut").unwrap();
+        table.set("startDelay", 0.25_f32).unwrap();
+        table.set("onStart", "onMoveStart").unwrap();
+        table.set("onUpdate", " ").unwrap();
+        table.set("onComplete", "onMoveDone").unwrap();
+
+        let options = parse_options(Some(&Value::Table(table)));
+        assert_eq!(options.ease, "sineOut");
+        assert!((options.start_delay - 0.25).abs() < f32::EPSILON);
+        assert_eq!(options.on_start.as_deref(), Some("onMoveStart"));
+        assert_eq!(options.on_update, None);
+        assert_eq!(options.on_complete.as_deref(), Some("onMoveDone"));
+
+        let defaults = parse_options(None);
+        assert_eq!(defaults.ease, "linear");
+        assert_eq!(defaults.on_start, None);
+        assert_eq!(defaults.on_update, None);
+        assert_eq!(defaults.on_complete, None);
+    }
+
     #[test]
     fn easing_functions_preserve_endpoints() {
         for name in [
@@ -580,7 +673,7 @@ mod tests {
             noteTweenAngle('laneAngle', 2, 45, 1, 'sineInOut')
             noteTweenAlpha('laneAlpha', 3, 0.4, 1, 'linear')
             noteTweenDirection('laneDirection', 4, 180, 1, 'linear')
-            startTween('fade','sprite',{alpha=0.2,y=80},1,{ease='sineOut',startDelay=0.25})
+            startTween('fade','sprite',{alpha=0.2,y=80},1,{ease='sineOut',startDelay=0.25,onStart='fadeStart',onUpdate='fadeUpdate',onComplete='fadeDone'})
             cancelTimer('old')
             cancelTween('oldTween')
         "#,
@@ -624,9 +717,25 @@ mod tests {
                 && values.first().is_some_and(|value| value == &(expected_property.to_string(), expected_value)))
             );
         }
-        assert!(
-            matches!(&commands[7],LuaSchedulerCommand::StartTween{tag,values,start_delay,..} if tag=="fade" && values.len()==2 && *start_delay==0.25)
-        );
+        assert!(matches!(
+            &commands[7],
+            LuaSchedulerCommand::StartTween {
+                tag,
+                values,
+                start_delay,
+                on_start,
+                on_update,
+                on_complete,
+                emit_completed,
+                ..
+            } if tag == "fade"
+                && values.len() == 2
+                && *start_delay == 0.25
+                && on_start.as_deref() == Some("fadeStart")
+                && on_update.as_deref() == Some("fadeUpdate")
+                && on_complete.as_deref() == Some("fadeDone")
+                && !*emit_completed
+        ));
         assert!(matches!(&commands[8],LuaSchedulerCommand::CancelTimer(tag) if tag=="old"));
         assert!(matches!(&commands[9],LuaSchedulerCommand::CancelTween(tag) if tag=="oldTween"));
     }
