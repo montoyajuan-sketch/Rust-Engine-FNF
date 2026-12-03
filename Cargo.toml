@@ -52,7 +52,12 @@ categories = ["android.intent.category.LAUNCHER"]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# mlua propagates Lua errors with lua_error/longjmp. On MSVC, longjmp unwinds
+# through Rust frames, so those frames need unwind tables: panic=abort makes
+# any script error abort the process with "panic in a function that cannot
+# unwind" instead of surfacing as a normal Lua error. Android has its own
+# profile and keeps panic=abort.
+panic = "unwind"
 strip = true
 
 [[bin]]
